@@ -1,0 +1,424 @@
+import SwiftUI
+
+struct CreateWorkspaceView: View {
+    private typealias Route = WorkspaceCreationDraft.Route
+
+    @Environment(AppCoordinator.self) var coordinator
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) var colorScheme
+
+    private let session: BackendSession
+    private let persistsDraft: Bool
+    @State private var form: WorkspaceCreationDraft
+    @State private var branchSearchText = ""
+    @State private var completedBranchQuery: String?
+    @State private var branchSearchResults: [String] = []
+    @State private var branchSearchTask: Task<Void, Never>?
+    @State private var settledLoads = SpecialistPickerView.SettledLoads()
+    @State private var isCreating = false
+    @State private var errorMessage: String?
+    @State private var showError = false
+    @State private var catalogConsumer = UUID()
+    @State private var catalogIsVisible = true
+
+    init(session: BackendSession, coordinator: AppCoordinator, pullRequest: PullRequestListItem? = nil) {
+        self.session = session
+        persistsDraft = pullRequest == nil
+        _form = State(initialValue: pullRequest.map(coordinator.makeWorkspaceCreationDraft(for:)) ?? coordinator.makeWorkspaceCreationDraft())
+    }
+
+    private var githubStore: GitHubRepoStore { session.githubRepoStore }
+    private var optionsStore: CreationOptionsStore { session.creationOptionsStore }
+
+    private var specialists: [SpecialistInfo] {
+        CreationSelectionPolicy.workspacePickerSpecialists(optionsStore.specialists)
+    }
+    private var providerOptions: WorkspaceProviderOptions { optionsStore.workspaceProviderOptions }
+    private var providers: [ProviderInfo] { providerOptions.providers }
+    private var models: [ModelInfo] {
+        form.agentSelection.provider.flatMap { optionsStore.models(for: $0.id) } ?? []
+    }
+    private var reasoningLevels: [String] {
+        CreationSelectionPolicy.workspaceReasoningLevels(
+            provider: form.agentSelection.provider, model: form.agentSelection.model, models: models
+        )
+    }
+    private var validatedReasoningEffort: String? {
+        CreationSelectionPolicy.reconciledReasoningEffort(
+            current: form.agentSelection.reasoningEffort, effortLevels: reasoningLevels
+        )
+    }
+    private var isLoadingOptions: Bool {
+        Self.showsOptionsLoading(
+            storeIsLoading: optionsStore.isLoading,
+            storeHasLoaded: optionsStore.hasLoaded,
+            settled: settledLoads.options
+        )
+    }
+    private var isLoadingSelectedModelCatalog: Bool {
+        Self.showsModelCatalogLoading(
+            catalogCached: form.agentSelection.provider.map { optionsStore.models(for: $0.id) != nil },
+            settled: form.agentSelection.provider.map { settledLoads.modelProviders.contains($0.id) } ?? false
+        )
+    }
+    private var branchState: GitHubBranchLoadState {
+        guard let repo = form.selectedRepo else { return GitHubBranchLoadState() }
+        return githubStore.branchState(for: repo)
+    }
+    private var branchListing: GitHubBranchListing? { branchState.displayed }
+    private var branchLoadError: String? { branchState.error }
+    private var isLoadingBranches: Bool {
+        branchListing == nil && branchLoadError == nil
+    }
+
+    var body: some View {
+        navigationContent
+        .onAppear { catalogIsVisible = true }
+        .onDisappear {
+            if persistsDraft { coordinator.workspaceCreationDraft = form.resumable }
+            catalogIsVisible = false
+            optionsStore.releaseCatalogs(consumer: catalogConsumer)
+            form.images.cancelImport()
+        }
+        .onChange(of: branchListing) { _, listing in
+            if let listing { reconcileBranchSelection(with: listing) }
+        }
+        .onChange(of: githubStore.loadGeneration) { _, _ in
+            reloadBranchesAfterInvalidation()
+        }
+        .onChange(of: optionsStore.loadGeneration) { _, _ in
+            reloadOptionsAfterInvalidation()
+        }
+    }
+
+    private var navigationContent: some View {
+        NavigationStack(path: $form.navigationPath) {
+            repositoryStep
+                .navigationDestination(for: Route.self) { destination(for: $0) }
+        }
+        .onChange(of: optionsStore.specialists) { _, _ in
+            reconcileSpecialistSelection()
+        }
+        .onChange(of: providerOptions.state) { _, _ in
+            Task { await reconcileProviderSelection() }
+        }
+        .onChange(of: models) { _, models in
+            form.agentSelection.reconcileModels(models)
+        }
+        .onChange(of: form.agentSelection.specialist) { _, _ in
+            form.agentSelection.reconcileModels(models)
+        }
+        .onChange(of: reasoningLevels) { _, _ in
+            form.agentSelection.reconcileReasoning(effortLevels: reasoningLevels)
+        }
+    }
+
+    private func reloadBranchesAfterInvalidation() {
+        guard form.navigationPath.contains(.branches) else { return }
+        Task { await fetchBranches() }
+    }
+
+    private func reloadOptionsAfterInvalidation() {
+        settledLoads.reset()
+        guard form.navigationPath.contains(.create) else { return }
+        Task { await fetchCreationOptions() }
+    }
+}
+
+extension CreateWorkspaceView {
+    private var repositoryStep: some View {
+        let createRepository = {
+            form.navigationPath.append(.newRepository)
+        }
+        return CreateWorkspaceRepoStepView(
+            store: githubStore,
+            selectedRepo: form.selectedRepo,
+            onClose: { dismiss() },
+            onSelect: selectRepository,
+            onCreateRepository: createRepository
+        )
+    }
+
+    private var newRepositoryStep: some View {
+        let advance: (String) -> Void = { path in
+            form.newRepositoryPath = path
+            form.navigationPath.append(.create)
+        }
+        return CreateWorkspaceNewRepoView(
+            draft: $form.newRepositoryDraft,
+            connection: session.connection,
+            attempts: form.creationAttempts,
+            onBack: { form.navigationPath.removeLast() },
+            onNext: advance
+        )
+    }
+
+    @ViewBuilder
+    private func destination(for route: Route) -> some View {
+        switch route {
+        case .newRepository:
+            newRepositoryStep
+        case .branches:
+            branchStep
+        case .create:
+            CreateWorkspaceSpecialistStepView(
+                repositoryFullName: form.navigationPath.contains(.newRepository) ? (form.newRepositoryPath ?? "") : (form.selectedRepo?.fullName ?? ""),
+                branch: form.navigationPath.contains(.newRepository) ? nil : form.selectedBranch,
+                specialists: specialists,
+                isLoadingSpecialists: isLoadingOptions,
+                selectedSpecialist: Binding(get: { form.agentSelection.specialist }, set: { form.agentSelection.selectSpecialist($0) }),
+                providers: providers,
+                isLoadingProviders: isLoadingOptions || providerOptions.isLoading || isLoadingSelectedModelCatalog,
+                providerGuidance: providerOptions.guidance,
+                selectedProvider: form.agentSelection.provider,
+                models: models,
+                selectedModel: Binding(get: { form.agentSelection.model }, set: { form.agentSelection.selectModel($0) }),
+                reasoningLevels: reasoningLevels,
+                selectedReasoningEffort: Binding(get: { form.agentSelection.reasoningEffort }, set: { form.agentSelection.selectReasoning($0) }),
+                messageText: $form.messageText,
+                images: form.images,
+                isCreating: isCreating || form.videoSubmission?.isSubmitting == true,
+                videoSubmission: form.videoSubmission,
+                allowsCreation: coordinator.canCreateWorkspace,
+                errorMessage: errorMessage,
+                showError: $showError,
+                colorScheme: colorScheme,
+                onSelectProvider: selectProvider,
+                onRetryProviders: { Task { await fetchCreationOptions() } },
+                onBack: {
+                    guard !isCreating, form.videoSubmission?.isSubmitting != true, form.navigationPath.last == .create else { return }
+                    if form.videoSubmission != nil { dismiss(); return }
+                    form.navigationPath.removeLast()
+                },
+                onCreate: createWorkspace,
+                onLoad: fetchCreationOptions
+            )
+        }
+    }
+
+    private var branchStep: some View {
+        CreateWorkspaceBranchStepView(
+            repositoryFullName: form.selectedRepo?.fullName ?? "",
+            displayedBranches: displayedBranches,
+            defaultBranch: branchListing?.defaultBranch,
+            isLoading: isLoadingBranches,
+            loadError: branchLoadError,
+            selectedBranch: $form.selectedBranch,
+            searchText: $branchSearchText,
+            colorScheme: colorScheme,
+            onRetry: { Task { await fetchBranches() } },
+            onNext: { form.navigationPath.append(.create) },
+            onLoad: { await fetchBranches() },
+            onSearchTextChanged: scheduleBranchSearch
+        )
+    }
+
+    private func reconcileBranchSelection(with listing: GitHubBranchListing) {
+        if let pinned = form.pinnedBranch, form.selectedBranch == pinned { return }
+        form.selectedBranch = Self.preselectedBranch(
+            current: form.selectedBranch,
+            branches: Self.orderedBranches(listing.branches, defaultBranch: listing.defaultBranch),
+            defaultBranch: listing.defaultBranch
+        )
+    }
+
+    private var displayedBranches: [String] {
+        Self.displayedBranches(
+            loaded: Self.including(form.pinnedBranch, in: branchListing?.branches ?? []),
+            defaultBranch: branchListing?.defaultBranch,
+            query: branchSearchText,
+            searchResults: branchSearchResults,
+            completedQuery: completedBranchQuery
+        )
+    }
+
+    private func selectRepository(_ repo: GitHubRepo) {
+        guard form.navigationPath.isEmpty else { return }
+        if form.selectedRepo?.id != repo.id {
+            form.selectedBranch = nil
+            form.pinnedBranch = nil
+        }
+        form.selectedRepo = repo
+        branchSearchTask?.cancel()
+        branchSearchText = ""
+        completedBranchQuery = nil
+        branchSearchResults = []
+        if form.selectedBranch == nil, let cached = branchListing {
+            reconcileBranchSelection(with: cached)
+        }
+        form.navigationPath.append(.branches)
+    }
+
+    private func fetchBranches() async {
+        guard let repo = form.selectedRepo else { return }
+        if form.selectedBranch == nil, let cached = githubStore.cachedBranchListing(for: repo) {
+            reconcileBranchSelection(with: cached)
+        }
+        await githubStore.loadPickerBranches(for: repo)
+    }
+
+    private func scheduleBranchSearch(for text: String) {
+        branchSearchTask?.cancel()
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, let repo = form.selectedRepo, !repo.isLocal else {
+            completedBranchQuery = nil
+            branchSearchResults = []
+            return
+        }
+        guard query != completedBranchQuery else { return }
+        branchSearchTask = Task {
+            try? await Task.sleep(for: Constants.CreateWorkspace.branchSearchDebounce)
+            guard !Task.isCancelled else { return }
+            guard let results = try? await githubStore.fetchRemoteBranches(
+                owner: repo.owner, repo: repo.name, prefix: query
+            ) else { return }
+            guard !Task.isCancelled else { return }
+            branchSearchResults = results
+            completedBranchQuery = query
+        }
+    }
+
+    private func fetchCreationOptions() async {
+        guard catalogIsVisible, !Task.isCancelled else { return }
+        optionsStore.retainCreationOptions(consumer: catalogConsumer)
+        let generation = optionsStore.loadGeneration
+        async let providerLoad: Void = providerOptions.load()
+        await optionsStore.loadIfNeeded(consumer: catalogConsumer)
+        await providerLoad
+        guard settledLoads.settleOptions(startedAt: generation, current: optionsStore.loadGeneration) else {
+            return
+        }
+        reconcileSpecialistSelection()
+        await reconcileProviderSelection()
+    }
+
+    private func reconcileSpecialistSelection() {
+        form.agentSelection.reconcileSpecialist(catalog: optionsStore.specialists)
+    }
+
+    private func reconcileProviderSelection() async {
+        guard catalogIsVisible else { return }
+        form.agentSelection.reconcileProvider(state: providerOptions.state)
+        optionsStore.selectModelProvider(form.agentSelection.provider?.id, consumer: catalogConsumer)
+        guard !providerOptions.isLoading, let provider = form.agentSelection.provider else { return }
+        await loadModels(for: provider)
+    }
+
+    private func selectProvider(_ provider: ProviderInfo) {
+        guard providers.contains(provider), provider.isSelectable, provider.id != form.agentSelection.provider?.id else { return }
+        form.agentSelection.selectProvider(provider)
+        Task { await loadModels(for: provider) }
+    }
+
+    private func loadModels(for provider: ProviderInfo) async {
+        guard catalogIsVisible, form.agentSelection.provider?.id == provider.id, !Task.isCancelled else { return }
+        optionsStore.selectModelProvider(provider.id, consumer: catalogConsumer)
+        let generation = optionsStore.loadGeneration
+        await optionsStore.loadModelsIfNeeded(providerId: provider.id, consumer: catalogConsumer)
+        settledLoads.settleModels(
+            for: provider.id,
+            startedAt: generation,
+            current: optionsStore.loadGeneration
+        )
+        if generation == optionsStore.loadGeneration, form.agentSelection.provider?.id == provider.id {
+            form.agentSelection.reconcileModels(models)
+        }
+    }
+}
+
+extension CreateWorkspaceView {
+    private func createWorkspace() {
+        guard !isCreating, !form.images.isImporting, coordinator.canCreateWorkspace,
+              form.videoSubmission != nil || canSubmitProvider,
+              let source = repositorySource else { return }
+        isCreating = true
+
+        Task { await performCreateWorkspace(source: source) }
+    }
+
+    private var repositorySource: WorkspaceRepositorySource? {
+        if form.navigationPath.contains(.newRepository) {
+            guard let path = form.newRepositoryPath, path == form.newRepositoryDraft.repositoryPath else { return nil }
+            return .newRepository(path: path)
+        }
+        guard let repo = form.selectedRepo, let branch = form.selectedBranch else { return nil }
+        if let path = repo.localPath {
+            return .local(path: path, baseRef: branch)
+        }
+        return .github(url: "https://github.com/\(repo.owner)/\(repo.name)", baseRef: branch)
+    }
+
+    private func performCreateWorkspace(source: WorkspaceRepositorySource) async {
+        guard coordinator.canCreateWorkspace, form.videoSubmission != nil || canSubmitProvider, !form.images.isImporting else {
+            isCreating = false
+            return
+        }
+        do {
+            if let submission = form.videoSubmission {
+                finishCreation(try await submission.submit())
+                isCreating = false
+                return
+            }
+            let idempotencyKey = form.creationAttempts.requestKey(for: source)
+            let params = Self.buildCreateWorkspaceParams(
+                source: source,
+                idempotencyKey: idempotencyKey,
+                initialAgent: InitialAgentInput(
+                    specialist: form.agentSelection.specialist,
+                    provider: form.agentSelection.provider,
+                    model: form.agentSelection.submittedModel(models: models),
+                    message: form.messageText,
+                    reasoningEffort: validatedReasoningEffort,
+                    imageBlocks: form.images.images.map(\.block)
+                )
+            )
+            try WorkspaceCreationImages.validateRequest(params)
+            form.creationAttempts.record(idempotencyKey, for: source)
+            if !form.images.videos.isEmpty {
+                let submission = try WorkspaceCreationVideoSubmission(connection: session.connection, params: params, videos: form.images.videos)
+                form.videoSubmission = submission
+                finishCreation(try await submission.submit())
+                isCreating = false
+                return
+            }
+            let result = try await session.connection.request(
+                "workspace.create",
+                params: params,
+                timeout: Self.createRequestTimeout
+            )
+            if let dictionary = result as? [String: Any],
+               let workspaceDictionary = dictionary["workspace"] as? [String: Any],
+               let workspace = WorkspaceStore.parseWorkspace(workspaceDictionary) {
+                finishCreation(workspace)
+            } else {
+                errorMessage = "Failed to parse workspace response."
+                showError = true
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            showError = true
+        }
+        isCreating = false
+    }
+
+    private func finishCreation(_ workspace: Workspace) {
+        session.workspaceStore.addOrUpdate(workspace)
+        let repoStore = githubStore
+        Task { await repoStore.fetchRecentRepos() }
+        form.didCreateWorkspace = true
+        coordinator.workspaceCreationDraft = nil
+        HapticManager.notification(.success)
+        dismiss()
+        coordinator.onSelectWorkspace(workspace.id)
+    }
+
+    private var canSubmitProvider: Bool {
+        !Self.isCreateDisabled(
+            isCreating: false,
+            isLoadingProviders: isLoadingOptions || providerOptions.isLoading || isLoadingSelectedModelCatalog,
+            providers: providers,
+            selectedProvider: form.agentSelection.provider,
+            allowsCreation: coordinator.canCreateWorkspace
+        )
+    }
+}

@@ -1,0 +1,329 @@
+import Combine
+import Foundation
+@testable import Intent
+import Network
+import os
+import Testing
+
+@Suite(.serialized)
+struct ConnectionManagerTests {
+    private final class ResponseCapture {
+        var value: Any?
+        var error: (any Error)?
+    }
+
+    @Test @MainActor func observableStateKeepsCombineBridgesInSync() {
+        let manager = ConnectionManager.shared
+        let originalConnectionState = manager.connectionState
+        let originalCertMismatch = manager.certMismatchDetected
+        var receivedConnectionStates: [ConnectionState] = []
+        var receivedCertMismatches: [Bool] = []
+
+        let connectionCancellable = manager.connectionStatePublisher.sink { state in
+            receivedConnectionStates.append(state)
+        }
+        let certCancellable = manager.certMismatchPublisher.sink { mismatchDetected in
+            receivedCertMismatches.append(mismatchDetected)
+        }
+
+        manager.connectionState = .connecting
+        manager.certMismatchDetected = true
+
+        #expect(receivedConnectionStates.last == .connecting)
+        #expect(receivedCertMismatches.last == true)
+
+        manager.connectionState = originalConnectionState
+        manager.certMismatchDetected = originalCertMismatch
+        withExtendedLifetime((connectionCancellable, certCancellable)) {}
+    }
+
+    @Test @MainActor func shortLivedConnectionCarriesReconnectBackoffForward() {
+        #expect(ConnectionManager.reconnectStartingAttempt(
+            connectionLifetime: nil,
+            previousAttempt: 4
+        ) == 1)
+        #expect(ConnectionManager.reconnectStartingAttempt(
+            connectionLifetime: 10,
+            previousAttempt: 4
+        ) == 1)
+        #expect(ConnectionManager.reconnectStartingAttempt(
+            connectionLifetime: 9.9,
+            previousAttempt: 0
+        ) == 2)
+        #expect(ConnectionManager.reconnectStartingAttempt(
+            connectionLifetime: 1,
+            previousAttempt: 4
+        ) == 5)
+    }
+
+    // MARK: - Event handlers
+
+    @Test @MainActor func eventHandlerReceivesEvents() {
+        let manager = ConnectionManager.shared
+        var receivedMethod: String?
+        var receivedParams: Any?
+        let handlerId = manager.onEvent { method, params in
+            receivedMethod = method
+            receivedParams = params
+        }
+
+        let notification = """
+        {"jsonrpc":"2.0","method":"events.event","params":{"type":"workspace:updated","data":{"id":"ws-1"}}}
+        """
+        manager.dispatchMessage(notification)
+
+        #expect(receivedMethod == "events.event")
+        #expect(receivedParams != nil)
+        manager.removeEventHandler(id: handlerId)
+    }
+
+    // MARK: - Message dispatch (response routing)
+
+    @Test @MainActor func dispatchResponseResolvesCorrectContinuation() async throws {
+        let manager = ConnectionManager.shared
+
+        let (expectation, capture) = installPendingResponse(manager, id: 999)
+        try await waitForPendingRequest(manager, id: 999)
+
+        let response = """
+        {"jsonrpc":"2.0","id":999,"result":{"workspaces":[]}}
+        """
+        manager.dispatchMessage(response)
+
+        await expectation.value
+        #expect(capture.value is [String: Any])
+    }
+
+    @Test @MainActor func dispatchErrorResponseRejectsContinuation() async throws {
+        let manager = ConnectionManager.shared
+
+        let (expectation, capture) = installPendingResponse(manager, id: 888)
+        try await waitForPendingRequest(manager, id: 888)
+
+        let errorResponse = """
+        {"jsonrpc":"2.0","id":888,"error":{"code":-1,"message":"Something went wrong"}}
+        """
+        manager.dispatchMessage(errorResponse)
+
+        await expectation.value
+        if let error = capture.error {
+            #expect(error.localizedDescription.contains("Something went wrong"))
+        } else {
+            Issue.record("Expected error but got success")
+        }
+    }
+
+    // MARK: - Request timeout (per-call override)
+
+    @Test @MainActor func perCallTimeoutFiresAtConfiguredBound() async throws {
+        let manager = ConnectionManager.shared
+        let start = ContinuousClock.now
+        let capture = ResponseCapture()
+        let pending = Task { @MainActor in
+            do {
+                capture.value = try await manager.awaitResponse(id: 7001, timeout: 0.05) { nil }
+            } catch {
+                capture.error = error
+            }
+        }
+        try await waitForPendingRequest(manager, id: 7001)
+
+        let perCallTimeoutClearBoundMilliseconds = 200
+        try await waitUntil(
+            "the per-call timeout to clear the request",
+            timeout: .milliseconds(perCallTimeoutClearBoundMilliseconds)
+        ) { manager.pendingRequests[7001] == nil }
+        manager.dispatchMessage("""
+        {"jsonrpc":"2.0","id":7001,"result":{"late":true}}
+        """)
+
+        await pending.value
+        if let error = capture.error {
+            #expect(error.localizedDescription.contains("didn’t hear back"))
+        } else {
+            Issue.record("Expected timeout error but got success")
+        }
+        #expect(ContinuousClock.now - start < .seconds(5))
+        #expect(manager.pendingRequests[7001] == nil)
+    }
+
+    @Test @MainActor func perCallTimeoutOverrideHonored() async throws {
+        let manager = ConnectionManager.shared
+        let capture = ResponseCapture()
+        let pending = Task { @MainActor in
+            do {
+                capture.value = try await manager.awaitResponse(id: 7002, timeout: 5.0) { nil }
+            } catch {
+                capture.error = error
+            }
+        }
+        try await waitForPendingRequest(manager, id: 7002)
+
+        try await expectNever("request 7002 settling before the per-call override") {
+            manager.pendingRequests[7002] == nil || capture.error != nil
+        }
+        manager.dispatchMessage("""
+        {"jsonrpc":"2.0","id":7002,"result":{"ok":true}}
+        """)
+
+        await pending.value
+        #expect(capture.error == nil)
+        #expect(capture.value is [String: Any])
+        #expect(manager.pendingRequests[7002] == nil)
+    }
+}
+
+extension ConnectionManagerTests {
+    @Test @MainActor func cancellingRequestCancelsWriteAndRemovesPendingResponse() async throws {
+        let manager = ConnectionManager.shared
+        let writeCancelled = OSAllocatedUnfairLock(initialState: false)
+        let capture = ResponseCapture()
+        let pending = Task { @MainActor in
+            do {
+                capture.value = try await manager.awaitResponse(id: 7004, timeout: 5.0) {
+                    Task {
+                        await suspendUntilCancelled()
+                        writeCancelled.withLock { $0 = true }
+                    }
+                }
+            } catch {
+                capture.error = error
+            }
+        }
+        try await waitForPendingRequest(manager, id: 7004)
+
+        pending.cancel()
+        await pending.value
+        if capture.error is CancellationError {
+        } else if let error = capture.error {
+            Issue.record("Expected CancellationError, got \(error)")
+        } else {
+            Issue.record("Expected cancellation")
+        }
+        let cancellationDeadline = ContinuousClock.now + .seconds(5)
+        while !writeCancelled.withLock({ $0 }) {
+            if ContinuousClock.now >= cancellationDeadline {
+                Issue.record("Timed out waiting for the write task to observe cancellation")
+                break
+            }
+            await Task.yield()
+        }
+
+        #expect(manager.pendingRequests[7004] == nil)
+        #expect(writeCancelled.withLock { $0 })
+    }
+
+    @MainActor
+    private func installPendingResponse(
+        _ manager: ConnectionManager,
+        id: Int
+    ) -> (Task<Void, Never>, ResponseCapture) {
+        let capture = ResponseCapture()
+        let task = Task { @MainActor in
+            do {
+                capture.value = try await withCheckedThrowingContinuation { continuation in
+                    manager.pendingRequests[id] = continuation
+                }
+            } catch {
+                capture.error = error
+            }
+        }
+        return (task, capture)
+    }
+
+    @MainActor
+    private func waitForPendingRequest(_ manager: ConnectionManager, id: Int) async throws {
+        let pendingRequestTimeoutSeconds = 5
+        try await waitUntil(
+            "pendingRequests[\(id)] to be registered",
+            timeout: .seconds(pendingRequestTimeoutSeconds)
+        ) { manager.pendingRequests[id] != nil }
+    }
+
+    // MARK: - failAllPending
+
+    @Test @MainActor func failAllPendingClearsRequests() async throws {
+        let manager = ConnectionManager.shared
+
+        let (task1, capture1) = installPendingResponse(manager, id: 100)
+        let (task2, capture2) = installPendingResponse(manager, id: 101)
+        try await waitForPendingRequest(manager, id: 100)
+        try await waitForPendingRequest(manager, id: 101)
+
+        manager.failAllPending(error: "Connection lost")
+
+        #expect(manager.pendingRequests.isEmpty)
+
+        await task1.value
+        if let error = capture1.error {
+            #expect(error.localizedDescription.contains("Connection lost"))
+        } else {
+            Issue.record("Expected error")
+        }
+        await task2.value
+        if let error = capture2.error {
+            #expect(error.localizedDescription.contains("Connection lost"))
+        } else {
+            Issue.record("Expected error")
+        }
+    }
+
+    @Test @MainActor func dispatchErrorResponsePreservesDataCode() async throws {
+        let manager = ConnectionManager.shared
+
+        let (expectation, capture) = installPendingResponse(manager, id: 889)
+
+        try await waitForPendingRequest(manager, id: 889)
+
+        let errorResponse = """
+        {"jsonrpc":"2.0","id":889,"error":{"code":-32602,"message":"unknown agent id: gone","data":{"code":"not-found"}}}
+        """
+        manager.dispatchMessage(errorResponse)
+
+        await expectation.value
+        if let error = capture.error {
+            let nsError = error as NSError
+            #expect(nsError.domain == "WebSocket")
+            #expect(nsError.code == -32_602)
+            #expect(nsError.intentErrorDataCode == "not-found")
+            #expect(nsError.isEntityNotFound)
+        } else {
+            Issue.record("Expected error but got success")
+        }
+    }
+
+    // MARK: - NSError.isEntityNotFound helper
+
+    @Test func isEntityNotFoundRequiresDomainCodeAndDataCode() {
+        let notFound = NSError(
+            domain: "WebSocket",
+            code: -32_602,
+            userInfo: [NSError.intentErrorDataCodeKey: "not-found"]
+        )
+        #expect(notFound.isEntityNotFound)
+
+        let invalidParams = NSError(
+            domain: "WebSocket",
+            code: -32_602,
+            userInfo: [NSError.intentErrorDataCodeKey: "invalid-params"]
+        )
+        #expect(!invalidParams.isEntityNotFound)
+
+        let bare = NSError(domain: "WebSocket", code: -32_602)
+        #expect(!bare.isEntityNotFound)
+
+        let wrongCode = NSError(
+            domain: "WebSocket",
+            code: -32_603,
+            userInfo: [NSError.intentErrorDataCodeKey: "not-found"]
+        )
+        #expect(!wrongCode.isEntityNotFound)
+
+        let wrongDomain = NSError(
+            domain: "SomeOtherDomain",
+            code: -32_602,
+            userInfo: [NSError.intentErrorDataCodeKey: "not-found"]
+        )
+        #expect(!wrongDomain.isEntityNotFound)
+    }
+}

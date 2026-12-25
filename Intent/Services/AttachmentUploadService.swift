@@ -1,0 +1,379 @@
+import CryptoKit
+import Foundation
+
+@MainActor
+final class AttachmentUploadService {
+    static let shared = AttachmentUploadService()
+
+    struct PlacedAttachment: Equatable, Sendable {
+        let attachmentId: String
+        let fileName: String
+        let path: String
+        let size: Int
+        let mimeType: String?
+        let uploadedAt: String?
+    }
+
+    enum UploadError: Error, Equatable {
+        case payloadTooLarge(size: Int)
+        case malformedResponse(method: String)
+        case unreadableFile
+    }
+
+    nonisolated private static let maxSingleShotMebibytes = 25
+    nonisolated private static let uploadChunkMebibytes = 16
+    nonisolated private static let transferTimeoutMinutes: TimeInterval = 5
+    nonisolated private static let secondsPerMinute: TimeInterval = 60
+    nonisolated static let maxSingleShotBytes = maxSingleShotMebibytes * ByteCount.mebibyte
+    nonisolated static let maxAttachmentBytes = ByteCount.gibibyte
+    nonisolated static let uploadChunkBytes = uploadChunkMebibytes * ByteCount.mebibyte
+    nonisolated static let hashBlockBytes = ByteCount.mebibyte
+    nonisolated static let transferTimeout = transferTimeoutMinutes * secondsPerMinute
+
+    typealias ProgressCallback = @MainActor (Double) -> Void
+
+    struct ChunkedPlacementMetadata {
+        let workspaceId: String
+        let fileName: String
+        let mimeType: String?
+        let size: Int
+        let sha256: String
+    }
+
+    private struct UploadSession: Sendable {
+        let uploadId: String
+        let maxChunkBytes: Int
+    }
+
+    nonisolated private struct PlacementContext {
+        let rpcClient: RPCClient
+        let workspaceId: String
+        let fileName: String
+        let mimeType: String?
+    }
+
+    nonisolated private struct ChunkedPlacement {
+        let context: PlacementContext
+        let size: Int
+        let sha256: String
+    }
+
+    @MainActor
+    private final class RPCClient {
+        let connection: ConnectionManagerRouting
+
+        init(connection: ConnectionManagerRouting) {
+            self.connection = connection
+        }
+
+        func placeAttachment(
+            workspaceId: String,
+            fileName: String,
+            encodedData: String,
+            mimeType: String?
+        ) async throws -> PlacedAttachment {
+            var params: [String: Any] = [
+                "workspaceId": workspaceId,
+                "fileName": fileName,
+                "data": encodedData
+            ]
+            if let mimeType, !mimeType.isEmpty { params["mimeType"] = mimeType }
+            let result = try await connection.request(
+                "file.placeAttachment",
+                params: params,
+                timeout: transferTimeout
+            )
+            return try parsePlacement(result, method: "file.placeAttachment")
+        }
+
+        func begin(
+            workspaceId: String,
+            fileName: String,
+            mimeType: String?,
+            size: Int,
+            sha256: String
+        ) async throws -> UploadSession {
+            var params: [String: Any] = [
+                "workspaceId": workspaceId,
+                "fileName": fileName,
+                "sizeBytes": size,
+                "sha256": sha256
+            ]
+            if let mimeType, !mimeType.isEmpty { params["mimeType"] = mimeType }
+            let result = try await connection.request(
+                "file.attachmentUpload.begin",
+                params: params,
+                timeout: transferTimeout
+            )
+            guard let dict = result as? [String: Any],
+                  let uploadId = dict["uploadId"] as? String,
+                  let maxChunkBytes = dict["maxChunkBytes"] as? Int,
+                  maxChunkBytes > 0
+            else { throw UploadError.malformedResponse(method: "file.attachmentUpload.begin") }
+            return UploadSession(uploadId: uploadId, maxChunkBytes: maxChunkBytes)
+        }
+
+        func uploadChunk(uploadId: String, sequence: Int, encodedData: String) async throws {
+            _ = try await connection.request(
+                "file.attachmentUpload.chunk",
+                params: [
+                    "uploadId": uploadId,
+                    "seq": sequence,
+                    "data": encodedData
+                ],
+                timeout: transferTimeout
+            )
+        }
+
+        func commit(uploadId: String) async throws -> PlacedAttachment {
+            let result = try await connection.request(
+                "file.attachmentUpload.commit",
+                params: ["uploadId": uploadId],
+                timeout: transferTimeout
+            )
+            return try parsePlacement(result, method: "file.attachmentUpload.commit")
+        }
+
+        func abort(uploadId: String) async {
+            _ = try? await connection.request(
+                "file.attachmentUpload.abort",
+                params: ["uploadId": uploadId],
+                timeout: transferTimeout
+            )
+        }
+    }
+
+    private let rpcClient: RPCClient
+
+    init(connection: ConnectionManagerRouting = ConnectionManager.shared) {
+        rpcClient = RPCClient(connection: connection)
+    }
+}
+
+extension AttachmentUploadService {
+    func placeData(
+        workspaceId: String,
+        fileName: String,
+        data: Data,
+        mimeType: String? = nil,
+        onProgress: ProgressCallback? = nil
+    ) async throws -> PlacedAttachment {
+        try await Self.place(
+            context: PlacementContext(
+                rpcClient: rpcClient,
+                workspaceId: workspaceId,
+                fileName: fileName,
+                mimeType: mimeType
+            ),
+            data: data,
+            onProgress: onProgress
+        )
+    }
+
+    func placeFile(
+        workspaceId: String,
+        fileName: String,
+        fileURL: URL,
+        mimeType: String? = nil,
+        forceChunked: Bool = false,
+        onProgress: ProgressCallback? = nil
+    ) async throws -> PlacedAttachment {
+        try await Self.placeFromFile(
+            context: PlacementContext(
+                rpcClient: rpcClient,
+                workspaceId: workspaceId,
+                fileName: fileName,
+                mimeType: mimeType
+            ),
+            fileURL: fileURL,
+            forceChunked: forceChunked,
+            onProgress: onProgress
+        )
+    }
+
+    // MARK: - Placement (nonisolated: hashing and disk reads stay off the
+    @concurrent
+    nonisolated private static func place(
+        context: PlacementContext,
+        data: Data,
+        onProgress: ProgressCallback?
+    ) async throws -> PlacedAttachment {
+        guard data.count <= maxAttachmentBytes else {
+            throw UploadError.payloadTooLarge(size: data.count)
+        }
+        if data.count <= maxSingleShotBytes {
+            return try await placeSingleShot(
+                context: context,
+                data: data
+            )
+        }
+        return try await placeChunked(
+            ChunkedPlacement(
+                context: context,
+                size: data.count,
+                sha256: sha256Hex(of: data)
+            ),
+            readChunk: { offset, length in
+                data.subdata(in: offset..<min(offset + length, data.count))
+            },
+            onProgress: onProgress
+        )
+    }
+
+    @concurrent
+    nonisolated private static func placeFromFile(
+        context: PlacementContext,
+        fileURL: URL,
+        forceChunked: Bool,
+        onProgress: ProgressCallback?
+    ) async throws -> PlacedAttachment {
+        let size = try fileSize(of: fileURL)
+        guard size <= maxAttachmentBytes else {
+            throw UploadError.payloadTooLarge(size: size)
+        }
+        if !forceChunked, size <= maxSingleShotBytes {
+            let data = try Data(contentsOf: fileURL)
+            return try await placeSingleShot(
+                context: context,
+                data: data
+            )
+        }
+        let sha256 = try sha256Hex(fileURL: fileURL)
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        return try await placeChunked(
+            ChunkedPlacement(
+                context: context,
+                size: size,
+                sha256: sha256
+            ),
+            readChunk: { offset, length in
+                try handle.seek(toOffset: UInt64(offset))
+                var chunk = Data(capacity: length)
+                while chunk.count < length,
+                      let piece = try handle.read(upToCount: length - chunk.count),
+                      !piece.isEmpty {
+                    chunk.append(piece)
+                }
+                return chunk
+            },
+            onProgress: onProgress
+        )
+    }
+
+    nonisolated private static func placeSingleShot(
+        context: PlacementContext,
+        data: Data
+    ) async throws -> PlacedAttachment {
+        try await context.rpcClient.placeAttachment(
+            workspaceId: context.workspaceId,
+            fileName: context.fileName,
+            encodedData: data.base64EncodedString(),
+            mimeType: context.mimeType
+        )
+    }
+
+    static func placeChunked(
+        connection: ConnectionManagerRouting,
+        metadata: ChunkedPlacementMetadata,
+        readChunk: @Sendable (_ offset: Int, _ length: Int) throws -> Data,
+        onProgress: ProgressCallback?
+    ) async throws -> PlacedAttachment {
+        try await placeChunked(
+            ChunkedPlacement(
+                context: PlacementContext(
+                    rpcClient: RPCClient(connection: connection),
+                    workspaceId: metadata.workspaceId,
+                    fileName: metadata.fileName,
+                    mimeType: metadata.mimeType
+                ),
+                size: metadata.size,
+                sha256: metadata.sha256
+            ),
+            readChunk: readChunk,
+            onProgress: onProgress
+        )
+    }
+
+    @concurrent
+    nonisolated private static func placeChunked(
+        _ placement: ChunkedPlacement,
+        readChunk: @Sendable (_ offset: Int, _ length: Int) throws -> Data,
+        onProgress: ProgressCallback?
+    ) async throws -> PlacedAttachment {
+        let session = try await placement.context.rpcClient.begin(
+            workspaceId: placement.context.workspaceId,
+            fileName: placement.context.fileName,
+            mimeType: placement.context.mimeType,
+            size: placement.size,
+            sha256: placement.sha256
+        )
+
+        let chunkBytes = min(uploadChunkBytes, session.maxChunkBytes)
+        let totalChunks = (placement.size + chunkBytes - 1) / chunkBytes
+        do {
+            for seq in 0..<totalChunks {
+                let chunk = try readChunk(seq * chunkBytes, chunkBytes)
+                try await placement.context.rpcClient.uploadChunk(
+                    uploadId: session.uploadId,
+                    sequence: seq,
+                    encodedData: chunk.base64EncodedString()
+                )
+                if let onProgress {
+                    await onProgress(Double(seq + 1) / Double(totalChunks))
+                }
+            }
+            return try await placement.context.rpcClient.commit(uploadId: session.uploadId)
+        } catch {
+            await placement.context.rpcClient.abort(uploadId: session.uploadId)
+            throw error
+        }
+    }
+
+    nonisolated private static func parsePlacement(
+        _ result: Any,
+        method: String
+    ) throws -> PlacedAttachment {
+        guard let dict = result as? [String: Any],
+              let attachmentId = dict["attachmentId"] as? String,
+              let fileName = dict["fileName"] as? String,
+              let path = dict["path"] as? String,
+              let size = dict["size"] as? Int
+        else { throw UploadError.malformedResponse(method: method) }
+        return PlacedAttachment(
+            attachmentId: attachmentId,
+            fileName: fileName,
+            path: path,
+            size: size,
+            mimeType: dict["mimeType"] as? String,
+            uploadedAt: dict["uploadedAt"] as? String
+        )
+    }
+
+    // MARK: - Hashing & file metadata
+
+    nonisolated static func sha256Hex(of data: Data) -> String {
+        hexString(SHA256.hash(data: data))
+    }
+
+    nonisolated static func sha256Hex(fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let block = try handle.read(upToCount: hashBlockBytes), !block.isEmpty {
+            hasher.update(data: block)
+        }
+        return hexString(hasher.finalize())
+    }
+
+    nonisolated private static func hexString(_ digest: SHA256.Digest) -> String {
+        digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated private static func fileSize(of url: URL) throws -> Int {
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else {
+            throw UploadError.unreadableFile
+        }
+        return size
+    }
+}

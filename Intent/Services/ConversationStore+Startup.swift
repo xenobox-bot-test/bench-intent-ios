@@ -1,0 +1,142 @@
+import Combine
+import Foundation
+
+extension ConversationStore {
+    func observeConnection() {
+        connectionObserver = connectionManager.connectionStatePublisher.sink { [weak self] state in
+            guard let self, state != observedConnectionState else { return }
+            observedConnectionState = state
+            guard streamingEventsActive else { return }
+            cancelBootstrap()
+            cancelMetadataRefreshes()
+            liveTranscript.prepareForReconnect()
+            if state == .connected { startBootstrap(reconnecting: true) }
+        }
+        feedObserver = connectionManager.globalSubscriptionPublisher.sink { [weak self] state in
+            guard let self, streamingEventsActive else { return }
+            if state != .subscribed {
+                needsFeedReconciliation = true
+                metadataReadyForEntry = false
+            } else if needsFeedReconciliation {
+                needsFeedReconciliation = false
+                guard let agentId else { return }
+                commands.agentDetails.invalidate(agentId: agentId)
+                scheduleMetadataRefresh()
+                refreshQueue()
+                invalidateSubscriptions()
+            }
+        }
+    }
+
+    func retainConversation(_ consumer: UUID, agentId: String, workspaceId: String) {
+        consumers.insert(consumer)
+        guard !streamingEventsActive || self.agentId != agentId else { return }
+        bootstrapWorkspaceHint = workspaceId
+        let knownWorkspace = commands.agentDetails.cached(agentId: agentId)?.values["workspaceId"] as? String
+        bindStreaming(agentId: agentId, workspaceId: knownWorkspace)
+        startBootstrap()
+    }
+
+    func resolveWorkspaceFromDetail() {
+        guard let agentId, let detail = commands.agentDetails.cached(agentId: agentId),
+              let workspace = detail.values["workspaceId"] as? String, !workspace.isEmpty else {
+            if let agentId { commands.agentDetails.invalidate(agentId: agentId) }
+            failWorkspaceAuthority()
+            return
+        }
+        let requestedWorkspace = workspaceId ?? bootstrapWorkspaceHint
+        workspaceId = workspace
+        liveTranscript.workspaceId = workspace
+        let recoveringFailure = workspaceAuthority.clearFailure()
+        if streamingEventsActive, requestedWorkspace != workspace || recoveringFailure { invalidateSubscriptions() }
+        let events = pendingWorkspaceEvents
+        pendingWorkspaceEvents.removeAll()
+        isFoldingWorkspaceEvents = true
+        let confirmed = commands.confirmedMarkerRevisions
+        for pending in events {
+            let changed = Set(confirmed.keys.filter { confirmed[$0] != pending.confirmedMarkerRevisions[$0] })
+                .union(detail.markerReadSequences.keys.filter { pending.receivedAt < detail.markerReadSequences[$0, default: 0] })
+            handleStreamEvent("event", params: pending.event, ignoringMarkers: changed, receivedAt: pending.receivedAt)
+        }
+        commands.queueMutations.finish()
+        isFoldingWorkspaceEvents = false
+        workspaceAuthority.release(ready: true)
+    }
+
+    func awaitWorkspaceAuthority() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard workspaceId == nil, bootstrapWorkspaceHint != nil else { return true }
+        guard streamingEventsActive, connectionManager.connectionState == .connected else { return false }
+        return await workspaceAuthority.wait()
+    }
+
+    func failWorkspaceAuthority() {
+        guard workspaceId == nil, bootstrapWorkspaceHint != nil else { return }
+        workspaceAuthority.fail()
+    }
+
+    func releaseConversation(_ consumer: UUID) {
+        guard consumers.remove(consumer) != nil, consumers.isEmpty else { return }
+        deactivateStreaming()
+    }
+
+    func startBootstrap(reconnecting: Bool = false) {
+        guard bootstrapTask == nil, streamingEventsActive, let agentId,
+              let workspace = workspaceId ?? bootstrapWorkspaceHint else { return }
+        let generation = bootstrapGeneration
+        bootstrapTask = Task { [weak self] in
+            guard let self, generation == bootstrapGeneration, !Task.isCancelled else { return }
+            async let transcript: () = loadInitialTranscript(agentId: agentId)
+            async let metadata: () = fetchAgentStreamingState(agentId: agentId, raiseOnly: !reconnecting, refresh: false)
+            async let queue: () = fetchQueue(agentId: agentId)
+            async let subscriptions: () = fetchSubscriptions(agentId: agentId, workspaceId: workspace)
+            _ = await (transcript, metadata, queue, subscriptions)
+        }
+    }
+
+    private func loadInitialTranscript(agentId: String) async {
+        guard !Task.isCancelled else { return }
+        await subscribeLiveChat(agentId: agentId, workspaceId: workspaceId)
+        guard !Task.isCancelled else { return }
+        await awaitLiveChatSnapshot()
+    }
+
+    func cancelBootstrap() {
+        bootstrapGeneration &+= 1
+        commands.queueMutations.cancel()
+        workspaceAuthority.reset()
+        pendingWorkspaceEvents.removeAll()
+        metadataReadyForEntry = false
+        bootstrapTask?.cancel()
+        bootstrapTask = nil
+        queueReads.cancel()
+        commands.invalidateQueueReads()
+        subscriptionReads.cancel()
+        watchedAgentCoordinator.invalidateReads()
+    }
+
+    func onReconnected() async {
+        guard streamingEventsActive else { return }
+        cancelBootstrap()
+        cancelMetadataRefreshes()
+        liveTranscript.prepareForReconnect()
+        startBootstrap(reconnecting: true)
+        await bootstrapTask?.value
+    }
+
+    @discardableResult
+    func observeStreaming(_ observer: @escaping (Bool) -> Void) -> UUID {
+        let id = UUID()
+        streamingObservers[id] = observer
+        return id
+    }
+
+    func notifyStreamingChanged() {
+        for observer in Array(streamingObservers.values) { observer(isStreaming) }
+    }
+
+    func notifyEntryStateChanged() {
+        guard !isFoldingWorkspaceEvents else { return }
+        for observer in Array(entryObservers.values) { observer() }
+    }
+}

@@ -1,0 +1,224 @@
+import Foundation
+@testable import Intent
+import Observation
+import PhotosUI
+import SwiftUI
+import Testing
+import UIKit
+
+@MainActor
+@Suite(.serialized)
+struct WorkspaceActionMenuDepthTests {
+    // MARK: - Raised attention rows while the menu is open
+
+    @Test func closedMenuKeepsAttentionRowsRaised() {
+        let presentation = WorkspaceAttentionCuePresentation.resolve(needsInput: true, actionMenuOpen: false)
+        #expect(presentation == .raised)
+        #expect(presentation.liftsTowardViewer)
+        #expect(!presentation.isHidden)
+    }
+
+    @Test func openMenuHidesRaisedRowsEntirely() {
+        let presentation = WorkspaceAttentionCuePresentation.resolve(needsInput: true, actionMenuOpen: true)
+        #expect(presentation == .suppressed)
+        #expect(presentation.isHidden)
+        #expect(!presentation.liftsTowardViewer)
+    }
+
+    @Test func rowsWithoutAttentionAreUnaffectedByTheMenu() {
+        #expect(WorkspaceAttentionCuePresentation.resolve(needsInput: false, actionMenuOpen: false) == .resting)
+        #expect(WorkspaceAttentionCuePresentation.resolve(needsInput: false, actionMenuOpen: true) == .resting)
+        #expect(!WorkspaceAttentionCuePresentation.resting.isHidden)
+        #expect(!WorkspaceAttentionCuePresentation.resting.liftsTowardViewer)
+    }
+
+    @Test func activityArrivingWhileOpenStaysHiddenUntilDismissal() {
+        var workspace = Self.workspace(attention: nil)
+        var sequence = [WorkspaceAttentionCuePresentation.resolve(for: workspace, actionMenuOpen: true)]
+        workspace = Self.workspace(attention: "unread")
+        sequence.append(.resolve(for: workspace, actionMenuOpen: true))
+        sequence.append(.resolve(for: workspace, actionMenuOpen: false))
+        #expect(sequence == [.resting, .suppressed, .raised])
+    }
+
+    @Test func blockedAndQuestionRowsAreHiddenToo() {
+        for status in ["blocked", "needs_attention"] {
+            let workspace = Self.workspace(attention: nil, displayStatus: status)
+            #expect(WorkspaceAttentionCuePresentation.resolve(for: workspace, actionMenuOpen: true) == .suppressed)
+        }
+    }
+
+    // MARK: - Action cards come forward
+
+    @Test func reduceTransparencySwapsGlassForAnOpaqueCard() {
+        #expect(WorkspaceActionMenuDepth.usesGlass(reduceTransparency: false))
+        #expect(!WorkspaceActionMenuDepth.usesGlass(reduceTransparency: true))
+    }
+
+    // MARK: - The open menu covers the floating composer (hosted)
+
+    @Test func openMenuCoversTheWindowChatComposerAndDismissalRestoresIt() async throws {
+        let coverage = ComposerCoverage()
+        let state = MenuState()
+        let host = try Host(MenuFixture(state: state, coverage: coverage))
+        defer { host.tearDown() }
+
+        try await Self.waitUntil("fixture mounted") { state.didAppear }
+        #expect(coverage.isForemost(depth: 0), "a closed menu covers nothing")
+
+        state.isOpen = true
+        try await Self.waitUntil("open menu covers the chat") { !coverage.isForemost(depth: 0) }
+        let covered = FloatingComposerPolicy.presentation(
+            isActiveChat: true,
+            isForemost: coverage.isForemost(depth: 0),
+            showsLoadingState: false,
+            composerVisible: true
+        )
+        #expect(covered == .covered, "the composer hides (unmounted: no input, focus or accessibility)")
+        #expect(!FloatingComposerPolicy.cancelsPhotoImport(from: .shown, to: covered), "opening the menu must not drop an in-flight import")
+
+        state.isOpen = false
+        try await Self.waitUntil("dismissal restores the composer") { coverage.isForemost(depth: 0) }
+        #expect(!FloatingComposerPolicy.cancelsPhotoImport(from: covered, to: .shown))
+
+        for _ in 0..<3 {
+            state.isOpen.toggle()
+            try await Self.waitUntil("toggle settles") { coverage.isForemost(depth: 0) == !state.isOpen }
+        }
+    }
+
+    @Test func menuCoverageKeepsAnImportInFlightAndRestoresAttachment() async throws {
+        let coverage = ComposerCoverage()
+        let state = MenuState()
+        let pipeline = ConversationAttachmentPipeline()
+        let (gate, release) = AsyncStream.makeStream(of: Void.self)
+        defer { release.finish() }
+        let image = try #require(UIImage(systemName: "photo")?.pngData())
+        pipeline.loadPhotoData = { _ in
+            for await _ in gate { break }
+            return image
+        }
+        pipeline.selectedPhotoItems = [PhotosPickerItem(itemIdentifier: "menu-import")]
+        pipeline.startLoadingSelectedPhotos(workspaceId: "demo-ws-dashboard")
+        let importTask = try #require(pipeline.photoImportTask)
+        let host = try Host(MenuFixture(state: state, coverage: coverage))
+        defer { host.tearDown() }
+        try await Self.waitUntil("fixture and import started") { state.didAppear && pipeline.isLoadingPhotos }
+
+        state.isOpen = true
+        try await Self.waitUntil("menu coverage registered") { !coverage.isForemost(depth: 0) }
+        let presentation = FloatingComposerPolicy.presentation(
+            isActiveChat: true,
+            isForemost: coverage.isForemost(depth: 0),
+            showsLoadingState: false,
+            composerVisible: true
+        )
+        if FloatingComposerPolicy.cancelsPhotoImport(from: .shown, to: presentation) {
+            pipeline.cancelPhotoImport()
+        }
+        release.yield()
+        release.finish()
+        await importTask.value
+        #expect(pipeline.pendingImages.count == 1)
+        state.isOpen = false
+        try await Self.waitUntil("menu dismissed") { coverage.isForemost(depth: 0) }
+        #expect(pipeline.pendingImages.count == 1)
+    }
+
+    @Test func menuTornDownWhileOpenReleasesItsCoverage() async throws {
+        let coverage = ComposerCoverage()
+        let state = MenuState()
+        state.isOpen = true
+        let host = try Host(MenuFixture(state: state, coverage: coverage))
+        defer { host.tearDown() }
+
+        try await Self.waitUntil("open menu covers the chat") { !coverage.isForemost(depth: 0) }
+        state.isMounted = false
+        try await Self.waitUntil("unmounting releases coverage") { coverage.isForemost(depth: 0) }
+    }
+
+    // MARK: - Fixtures
+
+    @Observable final class MenuState {
+        var isOpen = false
+        var isMounted = true
+        var didAppear = false
+    }
+
+    private struct MenuFixture: View {
+        let state: MenuState
+        let coverage: ComposerCoverage
+
+        var body: some View {
+            ZStack {
+                if state.isMounted {
+                    Color.clear
+                        .coversConversationComposers(while: state.isOpen)
+                        .onAppear { state.didAppear = true }
+                }
+            }
+            .environment(coverage)
+        }
+    }
+
+    @MainActor
+    private final class Host {
+        private var window: UIWindow?
+        private let previousKey: UIWindow?
+
+        init(_ root: some View) throws {
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            previousKey = scene.keyWindow
+            let window = UIWindow(windowScene: scene)
+            window.rootViewController = UIHostingController(rootView: root)
+            window.makeKeyAndVisible()
+            self.window = window
+        }
+
+        func tearDown() {
+            window?.isHidden = true
+            window?.rootViewController = nil
+            window = nil
+            previousKey?.makeKey()
+        }
+    }
+
+    private static func waitUntil(
+        _ what: String,
+        timeout: TimeInterval = 5,
+        _ condition: @MainActor () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() >= deadline {
+                Issue.record("timed out waiting for \(what)")
+                return
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    private static func workspace(attention: String?, id: String = "ws", displayStatus: String? = nil) -> Workspace {
+        Workspace(
+            id: id,
+            title: "Test",
+            branch: nil,
+            baseRef: nil,
+            status: nil,
+            activity: nil,
+            displayStatus: displayStatus,
+            attention: attention,
+            lastActivity: nil,
+            updatedAt: nil,
+            repositoryOwner: nil,
+            repositoryName: nil,
+            prStatus: nil,
+            prNumber: nil,
+            diffSummaryTotalFiles: nil,
+            taskStatsTotal: nil,
+            taskStatsCompleted: nil,
+            taskStatsInProgress: nil,
+            agentSummaryCount: nil
+        )
+    }
+}

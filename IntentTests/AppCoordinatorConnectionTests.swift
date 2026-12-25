@@ -1,0 +1,401 @@
+import Foundation
+@testable import Intent
+import Observation
+import Security
+import Synchronization
+import Testing
+import UIKit
+
+extension AppCoordinatorTests {
+    @Test @MainActor func currentScreenInvalidatesObservation() {
+        let coordinator = AppCoordinator(persistence: persistence)
+        let changeCount = Mutex(0)
+        withObservationTracking {
+            _ = coordinator.currentScreen
+        } onChange: {
+            changeCount.withLock { $0 += 1 }
+        }
+
+        coordinator.onConnectionSuccess()
+
+        #expect(changeCount.withLock { $0 } == 1)
+    }
+
+    // MARK: - Per-workspace navigation state restoration
+
+    func cleanupLastScreen() {
+        persistence.clearLastScreen(for: Self.windowBackend.connectionID)
+    }
+
+    // MARK: - Connection routing
+
+    func resetConnectionState() {
+        let persistenceManager = persistence
+        persistenceManager.deleteFromKeychain(account: persistenceManager.keychainAccountConnections)
+        persistenceManager.deleteFromKeychain(account: persistenceManager.keychainAccountServer)
+        persistenceManager.deleteFromKeychain(account: persistenceManager.keychainAccountToken)
+        persistenceManager.defaults.removeObject(forKey: persistenceManager.activeConnectionIdKey)
+        persistenceManager.defaults.removeObject(forKey: persistenceManager.serverKey)
+    }
+
+    func saveWorkspaceListScreen(for connection: StoredConnection) {
+        persistence.saveLastScreen(
+            PersistenceManager.SavedScreen(
+                screen: "workspaceList",
+                workspaceId: nil,
+                agentId: nil,
+                agentName: nil,
+                noteId: nil,
+                noteTitle: nil
+            ),
+            for: connection.id
+        )
+    }
+
+    static func makeConnection(port: Int) -> StoredConnection {
+        StoredConnection(
+            server: PairedServer(
+                hosts: ["10.0.0.1"],
+                port: port,
+                name: "daemon-\(port)",
+                pairedAt: Date()
+            ),
+            token: "tok-\(port)"
+        )
+    }
+
+    static func makeWorkspace(id: String) -> Workspace {
+        Workspace(
+            id: id,
+            title: "WS \(id)",
+            branch: nil,
+            baseRef: nil,
+            status: nil,
+            activity: nil,
+            displayStatus: nil,
+            lastActivity: nil,
+            updatedAt: nil,
+            repositoryOwner: nil,
+            repositoryName: nil,
+            prStatus: nil,
+            prNumber: nil,
+            diffSummaryTotalFiles: nil,
+            taskStatsTotal: nil,
+            taskStatsCompleted: nil,
+            taskStatsInProgress: nil,
+            agentSummaryCount: nil
+        )
+    }
+
+    @MainActor static func seedWorkspaceStore() {
+        WorkspaceStore.shared.workspaces = [makeWorkspace(id: "stale-ws")]
+        WorkspaceStore.shared.setLastUpdated(Date())
+    }
+
+    @MainActor static func resetWorkspaceStore() {
+        WorkspaceStore.shared.workspaces = []
+        WorkspaceStore.shared.setLastUpdated(nil)
+    }
+
+    @Test @MainActor func onLoadComplete_routesToConnectingWhenWindowIsBound() {
+        resetConnectionState()
+        defer { resetConnectionState() }
+
+        let stored = persistence.upsertConnection(Self.makeConnection(port: 4242))
+        persistence.setActiveConnection(id: stored.id)
+
+        let coordinator = AppCoordinator(
+            backendID: BackendID(stored.id),
+            persistence: persistence,
+            syncedRegistry: Self.syncedRegistry(payloads: [])
+        )
+        coordinator.onLoadComplete()
+
+        if case .connecting = coordinator.currentScreen {
+        } else {
+            Issue.record("Expected .connecting, got \(coordinator.currentScreen)")
+        }
+    }
+
+    @Test @MainActor func onLoadComplete_routesToPairingWhenWindowIsUnbound() {
+        resetConnectionState()
+        defer { resetConnectionState() }
+
+        persistence.upsertConnection(Self.makeConnection(port: 4242))
+
+        let coordinator = AppCoordinator(
+            persistence: persistence,
+            syncedRegistry: Self.syncedRegistry(payloads: [])
+        )
+        coordinator.onLoadComplete()
+
+        if case .pairing = coordinator.currentScreen {
+        } else {
+            Issue.record("Expected .pairing, got \(coordinator.currentScreen)")
+        }
+    }
+
+    @Test @MainActor func onLoadComplete_boundWindowDialsWithoutLastUsedPointer() {
+        resetConnectionState()
+        defer { resetConnectionState() }
+
+        let stored = persistence.upsertConnection(Self.makeConnection(port: 4242))
+
+        let coordinator = AppCoordinator(
+            backendID: BackendID(stored.id),
+            persistence: persistence,
+            syncedRegistry: Self.syncedRegistry(payloads: [])
+        )
+        coordinator.onLoadComplete()
+
+        if case .connecting = coordinator.currentScreen {
+        } else {
+            Issue.record("Expected .connecting, got \(coordinator.currentScreen)")
+        }
+    }
+
+    @Test @MainActor func onLogOff_forgetsWindowBackendOnly_flagsSavedConnections() {
+        resetConnectionState()
+        defer { resetConnectionState() }
+
+        let active = persistence.upsertConnection(Self.makeConnection(port: 1))
+        let other = persistence.upsertConnection(Self.makeConnection(port: 2))
+        persistence.setActiveConnection(id: active.id)
+
+        let coordinator = AppCoordinator(backendID: BackendID(active.id), persistence: persistence)
+        coordinator.onLogOff()
+
+        #expect(persistence.loadConnections().map(\.id) == [other.id])
+        #expect(persistence.activeConnection() == nil)
+        #expect(
+            coordinator.pairingShowsSavedConnections,
+            "Pairing surface should offer the remaining saved connections"
+        )
+        if case .pairing = coordinator.currentScreen {
+        } else {
+            Issue.record("Expected .pairing, got \(coordinator.currentScreen)")
+        }
+    }
+
+    @Test @MainActor func onLogOff_lastConnection_behavesLikeFirstRun() {
+        resetConnectionState()
+        defer { resetConnectionState() }
+
+        let only = persistence.upsertConnection(Self.makeConnection(port: 1))
+        persistence.setActiveConnection(id: only.id)
+
+        let coordinator = AppCoordinator(backendID: BackendID(only.id), persistence: persistence)
+        coordinator.onLogOff()
+
+        #expect(persistence.loadConnections().isEmpty)
+        #expect(!coordinator.pairingShowsSavedConnections)
+        if case .pairing = coordinator.currentScreen {
+        } else {
+            Issue.record("Expected .pairing, got \(coordinator.currentScreen)")
+        }
+    }
+
+    @Test @MainActor func failedDeleteKeepsSavedStateAndLiveWindow() {
+        resetConnectionState()
+        defer { resetConnectionState() }
+        let storage = InMemoryKeychainStorage()
+        persistence.keychainStorage = storage
+        let stored = persistence.upsertConnection(Self.makeConnection(port: 1))
+        persistence.setActiveConnection(id: stored.id)
+        persistence.saveLastScreen(
+            PersistenceManager.SavedScreen(
+                screen: "workspaceList",
+                workspaceId: nil,
+                agentId: nil,
+                agentName: nil,
+                noteId: nil,
+                noteTitle: nil
+            ),
+            for: stored.id
+        )
+        storage.setSaveFailure(true)
+        let fake = FakeConnectionManager()
+        let registry = Self.markOnlySessionRegistry()
+        let coordinator = AppCoordinator(
+            workspaceStore: WorkspaceStore.shared,
+            connection: fake,
+            backendID: BackendID(stored.id),
+            persistence: persistence,
+            sessionRegistry: registry
+        )
+        coordinator.currentScreen = .settings
+
+        #expect(!coordinator.onDeleteConnection(id: stored.id))
+
+        #expect(persistence.loadConnections() == [stored])
+        #expect(persistence.activeConnection()?.id == stored.id)
+        #expect(persistence.loadLastScreen(for: stored.id) != nil)
+        #expect(!registry.isBackendRemoved(BackendID(stored.id)))
+        #expect(fake.disconnectCallCount == 0)
+        if case .settings = coordinator.currentScreen {} else {
+            Issue.record("Failed deletion changed the current screen")
+        }
+    }
+}
+
+extension AppCoordinatorTests {
+    // MARK: - Window-scoped Settings / Log Off (spec lifecycle decision 2a)
+
+    @Test @MainActor func windowConnection_showsBoundBackendNotLastUsed() {
+        resetConnectionState()
+        defer { resetConnectionState() }
+
+        let bound = persistence.upsertConnection(Self.makeConnection(port: 1))
+        let lastUsed = persistence.upsertConnection(Self.makeConnection(port: 2))
+        persistence.setActiveConnection(id: lastUsed.id)
+
+        let coordinator = AppCoordinator(
+            backendID: BackendID(bound.id),
+            persistence: persistence,
+            syncedRegistry: Self.syncedRegistry(payloads: [])
+        )
+        #expect(coordinator.windowConnection?.id == bound.id)
+
+        let pairingWindow = AppCoordinator(
+            persistence: persistence,
+            syncedRegistry: Self.syncedRegistry(payloads: [])
+        )
+        #expect(
+            pairingWindow.windowConnection == nil,
+            "An unbound (pairing) window shows no connection record"
+        )
+    }
+
+    @Test @MainActor func onLogOff_boundWindow_forgetsOwnBackendOnly() {
+        resetConnectionState()
+        defer { resetConnectionState() }
+
+        let doomed = persistence.upsertConnection(Self.makeConnection(port: 1))
+        let other = persistence.upsertConnection(Self.makeConnection(port: 2))
+        persistence.setActiveConnection(id: other.id)
+        saveWorkspaceListScreen(for: doomed)
+        saveWorkspaceListScreen(for: other)
+
+        let registry = BackendSessionRegistry()
+        let coordinator = AppCoordinator(
+            backendID: BackendID(doomed.id),
+            persistence: persistence,
+            sessionRegistry: registry,
+            syncedRegistry: Self.syncedRegistry(payloads: [])
+        )
+        coordinator.onLogOff()
+
+        #expect(
+            persistence.loadConnections().map(\.id) == [other.id],
+            "Log Off must forget only this window's backend"
+        )
+        #expect(
+            persistence.activeConnection()?.id == other.id,
+            "Another backend's last-used pointer must survive"
+        )
+        #expect(registry.isBackendRemoved(BackendID(doomed.id)))
+        #expect(!registry.isBackendRemoved(BackendID(other.id)))
+        #expect(
+            persistence.loadLastScreen(for: doomed.id) == nil,
+            "The forgotten backend's saved screen must be cleared"
+        )
+        #expect(
+            persistence.loadLastScreen(for: other.id) != nil,
+            "Log Off must not clear another backend's saved screen"
+        )
+    }
+
+    @Test @MainActor func onConnectionSuccess_windowWithoutRestorationClaimLandsOnList() {
+        defer { cleanupLastScreen() }
+        persistence.saveLastScreen(
+            PersistenceManager.SavedScreen(
+                screen: "workspaceDetail",
+                workspaceId: "ws-owned",
+                agentId: nil,
+                agentName: nil,
+                noteId: nil,
+                noteTitle: nil
+            ),
+            for: Self.windowBackend.connectionID
+        )
+
+        let coordinator = AppCoordinator(
+            backendID: Self.windowBackend,
+            persistence: persistence
+        ) {
+        } claimScreenRestoration: {
+            false
+        }
+        coordinator.onConnectionSuccess()
+
+        if case .workspaceList = coordinator.currentScreen {
+        } else {
+            Issue.record("Expected .workspaceList for a non-restoring window, got \(coordinator.currentScreen)")
+        }
+
+        coordinator.onSelectWorkspace("ws-other")
+        #expect(
+            persistence.loadLastScreen(for: Self.windowBackend.connectionID)?.workspaceId == "ws-owned",
+            "A non-restoring window must not overwrite the saved screen"
+        )
+    }
+
+    @Test @MainActor func onPaired_resetsPairingShowsSavedConnections() {
+        resetConnectionState()
+        defer { resetConnectionState() }
+        let stored = persistence.upsertConnection(Self.makeConnection(port: 4242))
+        let coordinator = AppCoordinator(persistence: persistence)
+        coordinator.currentScreen = .pairing
+        coordinator.connectionScreen = .pairing(showsSavedConnections: true)
+        coordinator.onPaired(stored)
+        #expect(!coordinator.pairingShowsSavedConnections)
+    }
+
+    // MARK: - Removed backend window close fallback (spec decision 2)
+
+    @Test func removedWindowCloseDismissesWhenOtherWindowsExist() {
+        #expect(RemovedWindowCloseAction.forWindowCounts(
+            connectedWindowScenes: 2,
+            attachedRemovedBackendWindows: 0
+        ) == .dismiss)
+        #expect(RemovedWindowCloseAction.forWindowCounts(
+            connectedWindowScenes: 3,
+            attachedRemovedBackendWindows: 0
+        ) == .dismiss)
+    }
+
+    @Test func removedWindowCloseRetargetsLastWindowToPairing() {
+        #expect(RemovedWindowCloseAction.forWindowCounts(
+            connectedWindowScenes: 1,
+            attachedRemovedBackendWindows: 0
+        ) == .retargetToPairing)
+        #expect(RemovedWindowCloseAction.forWindowCounts(
+            connectedWindowScenes: 0,
+            attachedRemovedBackendWindows: 0
+        ) == .retargetToPairing)
+    }
+
+    @Test func removedWindowCloseExcludesSiblingsStillOnRemovedBackend() {
+        #expect(
+            RemovedWindowCloseAction.forWindowCounts(
+                connectedWindowScenes: 2,
+                attachedRemovedBackendWindows: 1
+            ) == .retargetToPairing,
+            "First of two removed-backend windows to decide must become the pairing survivor"
+        )
+        #expect(
+            RemovedWindowCloseAction.forWindowCounts(
+                connectedWindowScenes: 2,
+                attachedRemovedBackendWindows: 0
+            ) == .dismiss,
+            "The later window counts the rebound survivor and dismisses"
+        )
+        #expect(
+            RemovedWindowCloseAction.forWindowCounts(
+                connectedWindowScenes: 3,
+                attachedRemovedBackendWindows: 1
+            ) == .dismiss,
+            "With a window on another backend surviving, every removed-backend window dismisses"
+        )
+    }
+}

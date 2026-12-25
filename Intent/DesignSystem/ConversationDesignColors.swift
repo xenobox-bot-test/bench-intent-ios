@@ -1,0 +1,72 @@
+import SwiftUI
+
+extension Constants.Conversation.Design {
+    enum Palette {
+        private static let subtitleOpacity: Double = 0.5
+        private static let placeholderOpacity: Double = 0.4
+        private static let increasedForegroundOpacity: Double = 0.9
+        private static let increasedBorderOpacity: Double = 0.55
+
+        private static let lightSecondary = Color(sRGBHex: Constants.DesignPalette.darkGrey)
+        private static let darkRaisedSurface = Color(sRGBHex: Constants.DesignPalette.charcoalGrey)
+        private static let blocker = Color(sRGBHex: Constants.DesignPalette.blockerOrange)
+        private static let blockerBody = Color(sRGBHex: Constants.DesignPalette.blockerBody)
+        private static let borderAlpha: UInt32 = 0x1A
+        private static let borderOpacity = Constants.EightBitChannel.fraction(borderAlpha)
+
+        static let accent = Constants.Pairing.accent
+        static let onAccent = Constants.Pairing.onAccent
+
+        static func background(for scheme: ColorScheme) -> Color {
+            Constants.WorkspaceList.canvas(for: scheme)
+        }
+
+        static func surface(for scheme: ColorScheme) -> Color {
+            scheme == .dark ? Constants.Pairing.surface(for: scheme) : Constants.Pairing.background(for: scheme)
+        }
+
+        static func raisedSurface(for scheme: ColorScheme) -> Color {
+            scheme == .dark ? darkRaisedSurface : Theme.card(for: scheme)
+        }
+
+        static func foreground(for scheme: ColorScheme) -> Color {
+            Constants.Pairing.foreground(for: scheme)
+        }
+
+        static func assistantForeground(for scheme: ColorScheme) -> Color {
+            scheme == .dark ? .white : foreground(for: scheme)
+        }
+
+        static func secondaryForeground(
+            for scheme: ColorScheme, contrast: ColorSchemeContrast = .standard
+        ) -> Color {
+            if contrast == .increased {
+                return foreground(for: scheme).opacity(Self.increasedForegroundOpacity)
+            }
+            return scheme == .dark ? Constants.Pairing.mutedForeground(for: scheme) : Self.lightSecondary
+        }
+
+        static func subtitleForeground(for scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> Color {
+            foreground(for: scheme).opacity(contrast == .increased ? Self.increasedForegroundOpacity : Self.subtitleOpacity)
+        }
+
+        static func placeholderForeground(for scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> Color {
+            foreground(for: scheme).opacity(contrast == .increased ? Self.increasedForegroundOpacity : Self.placeholderOpacity)
+        }
+
+        static func border(for scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> Color {
+            if contrast == .increased {
+                return foreground(for: scheme).opacity(Self.increasedBorderOpacity)
+            }
+            return (scheme == .dark ? Color.white : .black).opacity(Self.borderOpacity)
+        }
+
+        static func blockerForeground(for scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> Color {
+            contrast == .increased ? foreground(for: scheme) : Self.blocker
+        }
+
+        static func blockerBodyForeground(for scheme: ColorScheme, contrast: ColorSchemeContrast = .standard) -> Color {
+            contrast == .increased ? secondaryForeground(for: scheme, contrast: contrast) : Self.blockerBody
+        }
+    }
+}

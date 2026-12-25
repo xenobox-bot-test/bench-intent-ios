@@ -1,0 +1,63 @@
+import XCTest
+
+nonisolated final class WorkspaceStatusImageUITests: XCTestCase {
+    private enum Fixture {
+        static let workspaceTitle = "Dark mode for settings screens"
+        static let statusImageLabel = "Workspace status image"
+        static let detailIdentifier = "workspaceDetail.statusImage"
+        static let lightboxLabel = "Image preview"
+        static let lightboxCloseLabel = "Close image"
+    }
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        continueAfterFailure = false
+    }
+
+    override func tearDownWithError() throws {
+        continueAfterFailure = true
+        try super.tearDownWithError()
+    }
+
+    @MainActor
+    func testStatusImageIsAbsentFromListAndOpensFullSizeFromDetail() {
+        let app = XCUIApplication.intent()
+        app.launchArguments += ["--demo-data"]
+        app.launch()
+
+        let workspaceRow = app.staticTexts[Fixture.workspaceTitle].firstMatch
+        if !workspaceRow.appears(timeout: 30) {
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            XCTAssertTrue(workspaceRow.appears(timeout: 15))
+        }
+
+        let listImage = app.descendants(matching: .any)[Fixture.statusImageLabel].firstMatch
+        XCTAssertFalse(
+            listImage.appears(timeout: 3),
+            "workspace list rows must not render status image thumbnails"
+        )
+
+        workspaceRow.tap()
+
+        let detailImage = app.descendants(matching: .any)
+            .matching(identifier: Fixture.detailIdentifier).firstMatch
+        XCTAssertTrue(
+            detailImage.appears(timeout: 15),
+            "status image never appeared in the workspace detail header"
+        )
+        let inlineWidth = detailImage.frame.width
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = "workspace-summary-and-image"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        detailImage.tap()
+
+        let lightbox = app.descendants(matching: .any)[Fixture.lightboxLabel].firstMatch
+        XCTAssertTrue(lightbox.appears(timeout: 10), "tapping the status image did not open the lightbox")
+        XCTAssertGreaterThanOrEqual(lightbox.frame.width, inlineWidth)
+
+        app.buttons[Fixture.lightboxCloseLabel].firstMatch.tap()
+        XCTAssertTrue(lightbox.disappears(timeout: 10), "the lightbox did not close")
+        XCTAssertTrue(detailImage.exists)
+    }
+}

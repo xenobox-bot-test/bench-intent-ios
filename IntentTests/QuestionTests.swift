@@ -1,0 +1,355 @@
+import Foundation
+@testable import Intent
+import Testing
+
+// MARK: - Shared fixtures
+
+private let kQuestionMime = "application/vnd.intent.question+json"
+
+private func questionJSON(
+    attachmentId: String = "tar-0123456789ab",
+    header: String = "Auth method",
+    question: String = "Which auth method?",
+    extras: String = ""
+) -> String {
+    """
+    {"attachmentId": "\(attachmentId)", "header": "\(header)", \
+    "question": "\(question)", \
+    "options": [{"label": "OAuth"}, {"label": "API key"}]\(extras)}
+    """
+}
+
+private func decodeBlock(_ json: String) throws -> ContentBlock {
+    try JSONDecoder().decode(ContentBlock.self, from: Data(json.utf8))
+}
+
+private func questionBlock(text: String, mimeType: String = kQuestionMime) -> ContentBlock {
+    ContentBlock(
+        type: .resource,
+        resource: ResourceContents(uri: "intent-question://q", mimeType: mimeType, text: text)
+    )
+}
+
+private func parseQuestion(_ json: String) -> Question? {
+    try? JSONDecoder().decode(Question.self, from: Data(json.utf8))
+}
+
+// MARK: - Resource block decoding
+
+struct ResourceBlockDecodingTests {
+    @Test func decodesResourceBlock() throws {
+        let block = try decodeBlock("""
+        {"type": "resource", "resource": {"uri": "intent-question://q", \
+        "mimeType": "\(kQuestionMime)", "text": "{}"}}
+        """)
+        #expect(block.type == .resource)
+        #expect(block.resource?.uri == "intent-question://q")
+        #expect(block.resource?.mimeType == kQuestionMime)
+        #expect(block.resource?.text == "{}")
+    }
+
+    @Test func resourceWithoutContentsStillDecodes() throws {
+        let block = try decodeBlock("{\"type\": \"resource\"}")
+        #expect(block.type == .resource)
+        #expect(block.resource == nil)
+    }
+
+    @Test func unknownTypeStillFallsBackToText() throws {
+        let block = try decodeBlock("{\"type\": \"bogus\", \"text\": \"hi\"}")
+        #expect(block.type == .text)
+        #expect(block.resolvedText == "hi")
+    }
+
+    @Test func resourceBlockSurvivesParseMessage() throws {
+        let dict: [String: Any] = [
+            "id": "msg-1",
+            "role": "assistant",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "contentBlocks": [
+                ["type": "text", "text": "hello"],
+                [
+                    "type": "resource",
+                    "resource": ["mimeType": kQuestionMime, "text": questionJSON()]
+                ]
+            ]
+        ]
+        let msg = try #require(ConversationMessage.parseMessage(dict))
+        let blocks = msg.contentBlocks
+        #expect(blocks.count == 2)
+        #expect(blocks[1].type == .resource)
+        #expect(Question.question(from: blocks[1])?.header == "Auth method")
+    }
+}
+
+// MARK: - Question payload validation (FE `isQuestion` parity)
+
+struct QuestionValidationTests {
+    @Test func decodesFullPayload() throws {
+        let question = try #require(parseQuestion("""
+        {"attachmentId": "tar-0123456789ab", "header": "Auth", "question": "Which?", \
+        "explanation": "Because", "multiSelect": true, "options": [\
+        {"label": "A", "description": "first"}, {"label": "B"}]}
+        """))
+        #expect(question.attachmentId == "tar-0123456789ab")
+        #expect(question.explanation == "Because")
+        #expect(question.multiSelect == true)
+        #expect(question.options == [
+            QuestionOption(label: "A", description: "first"),
+            QuestionOption(label: "B")
+        ])
+    }
+
+    @Test func minimalPayloadDefaultsMultiSelectFalse() throws {
+        let question = try #require(parseQuestion(questionJSON()))
+        #expect(question.explanation == nil)
+        #expect(question.multiSelect == false)
+    }
+
+    @Test func extraKeysAreAllowed() {
+        #expect(parseQuestion(questionJSON(extras: ", \"unknownKey\": 1")) != nil)
+    }
+
+    @Test func emptyAttachmentIdAllowed() {
+        #expect(parseQuestion(questionJSON(attachmentId: "")) != nil)
+    }
+
+    @Test func rejectsMissingAttachmentId() {
+        #expect(parseQuestion("""
+        {"header": "H", "question": "Q?", "options": [{"label": "A"}, {"label": "B"}]}
+        """) == nil)
+    }
+
+    @Test func rejectsNonStringAttachmentId() {
+        #expect(parseQuestion("""
+        {"attachmentId": 1, "header": "H", "question": "Q?", \
+        "options": [{"label": "A"}, {"label": "B"}]}
+        """) == nil)
+    }
+
+    @Test func rejectsEmptyHeader() {
+        #expect(parseQuestion(questionJSON(header: "")) == nil)
+    }
+
+    @Test func rejectsEmptyQuestion() {
+        #expect(parseQuestion(questionJSON(question: "")) == nil)
+    }
+
+    @Test func rejectsNullExplanation() {
+        #expect(parseQuestion(questionJSON(extras: ", \"explanation\": null")) == nil)
+    }
+
+    @Test func rejectsNumericMultiSelect() {
+        #expect(parseQuestion(questionJSON(extras: ", \"multiSelect\": 1")) == nil)
+    }
+
+    @Test func rejectsNullMultiSelect() {
+        #expect(parseQuestion(questionJSON(extras: ", \"multiSelect\": null")) == nil)
+    }
+
+    @Test func rejectsSingleOption() {
+        #expect(parseQuestion("""
+        {"attachmentId": "tar-0123456789ab", "header": "H", "question": "Q?", \
+        "options": [{"label": "A"}]}
+        """) == nil)
+    }
+
+    @Test func rejectsEmptyOptionLabel() {
+        #expect(parseQuestion("""
+        {"attachmentId": "tar-0123456789ab", "header": "H", "question": "Q?", \
+        "options": [{"label": ""}, {"label": "B"}]}
+        """) == nil)
+    }
+
+    @Test func rejectsNullOptionDescription() {
+        #expect(parseQuestion("""
+        {"attachmentId": "tar-0123456789ab", "header": "H", "question": "Q?", \
+        "options": [{"label": "A", "description": null}, {"label": "B"}]}
+        """) == nil)
+    }
+
+    @Test func rejectsNonArrayOptions() {
+        #expect(parseQuestion(questionJSON()
+            .replacingOccurrences(
+                of: "[{\"label\": \"OAuth\"}, {\"label\": \"API key\"}]",
+                with: "\"nope\""
+            )) == nil)
+    }
+
+    @Test func rejectsMalformedJSON() {
+        #expect(parseQuestion("not json") == nil)
+        #expect(parseQuestion("[1, 2]") == nil)
+    }
+}
+
+// MARK: - Parsing helpers (MIME-only strip + question(from:))
+
+struct QuestionParsingHelperTests {
+    @Test func isQuestionResourceBlockIsMimeOnly() {
+        #expect(Question.isQuestionResourceBlock(questionBlock(text: "garbage")))
+        #expect(Question.isQuestionResourceBlock(questionBlock(text: questionJSON())))
+    }
+
+    @Test func isQuestionResourceBlockRejectsOtherMimeAndTypes() {
+        #expect(!Question.isQuestionResourceBlock(questionBlock(text: "{}", mimeType: "text/plain")))
+        #expect(!Question.isQuestionResourceBlock(ContentBlock(type: .text, text: "hi")))
+        #expect(!Question.isQuestionResourceBlock(ContentBlock(type: .resource)))
+    }
+
+    @Test func questionFromValidBlock() throws {
+        let question = try #require(Question.question(from: questionBlock(text: questionJSON())))
+        #expect(question.question == "Which auth method?")
+        #expect(question.options.count == 2)
+    }
+
+    @Test func questionFromMalformedOrWrongMimeIsNil() {
+        #expect(Question.question(from: questionBlock(text: "garbage")) == nil)
+        #expect(Question.question(from: questionBlock(text: questionJSON(), mimeType: "text/plain")) == nil)
+        #expect(Question.question(from: ContentBlock(type: .resource)) == nil)
+    }
+
+    @Test func questionFromMetadataResourceFallback() throws {
+        let block = ContentBlock(
+            id: "b1",
+            type: .resource,
+            metadata: [
+                "resource": AnyCodable(
+                    [
+                        "mimeType": kQuestionMime,
+                        "text": questionJSON()
+                    ] as [String: Any]
+                )
+            ]
+        )
+        let question = try #require(Question.question(from: block))
+        #expect(question.attachmentId == "tar-0123456789ab")
+    }
+
+    @Test func explicitResourceTakesPrecedenceOverLegacyMetadataFallback() {
+        let block = ContentBlock(
+            id: "b1",
+            type: .resource,
+            resource: ResourceContents(uri: "intent-question://q", mimeType: "text/plain", text: questionJSON()),
+            metadata: [
+                "resource": AnyCodable(
+                    ["mimeType": kQuestionMime, "text": questionJSON()] as [String: Any]
+                )
+            ]
+        )
+
+        #expect(Question.question(from: block) == nil)
+    }
+}
+
+// MARK: - Answer flattening (FE `answer-message.ts` parity)
+
+struct AnswerFlatteningTests {
+    private let question = Question(
+        attachmentId: "tar-0123456789ab",
+        header: "Auth method",
+        question: "Which auth method?",
+        options: [QuestionOption(label: "OAuth"), QuestionOption(label: "API key")]
+    )
+
+    private func answer(
+        selectedLabels: [String] = [],
+        freeText: String = "",
+        skipped: Bool = false
+    ) -> QuestionAnswer {
+        QuestionAnswer(
+            question: question,
+            selectedLabels: selectedLabels,
+            freeText: freeText,
+            skipped: skipped
+        )
+    }
+
+    @Test func singleSelection() {
+        #expect(QuestionAnswer.flattenToMessage([answer(selectedLabels: ["OAuth"])])
+            == "Q: Which auth method?\nA: OAuth")
+    }
+
+    @Test func multiSelectCommaJoined() {
+        #expect(QuestionAnswer.flattenToMessage([answer(selectedLabels: ["OAuth", "API key"])])
+            == "Q: Which auth method?\nA: OAuth, API key")
+    }
+
+    @Test func freeTextAppendedAsOther() {
+        #expect(QuestionAnswer.flattenToMessage([answer(selectedLabels: ["OAuth"], freeText: "mTLS")])
+            == "Q: Which auth method?\nA: OAuth, (Other) mTLS")
+    }
+
+    @Test func freeTextOnly() {
+        #expect(QuestionAnswer.flattenToMessage([answer(freeText: "mTLS")])
+            == "Q: Which auth method?\nA: (Other) mTLS")
+    }
+
+    @Test func skippedWinsOverSelections() {
+        #expect(QuestionAnswer.flattenToMessage([answer(selectedLabels: ["OAuth"], skipped: true)])
+            == "Q: Which auth method?\nA: (skipped)")
+    }
+
+    @Test func emptyAnswerReadsAsSkipped() {
+        #expect(QuestionAnswer.flattenToMessage([answer()])
+            == "Q: Which auth method?\nA: (skipped)")
+    }
+
+    @Test func multipleAnswersJoinedByBlankLine() {
+        let second = Question(
+            attachmentId: "tar-ba9876543210",
+            header: "Region",
+            question: "Which region?",
+            options: [QuestionOption(label: "US"), QuestionOption(label: "EU")],
+            multiSelect: true
+        )
+        let message = QuestionAnswer.flattenToMessage([
+            answer(selectedLabels: ["OAuth"]),
+            QuestionAnswer(question: second, selectedLabels: ["US", "EU"], freeText: "", skipped: false)
+        ])
+        #expect(message == "Q: Which auth method?\nA: OAuth\n\nQ: Which region?\nA: US, EU")
+    }
+
+    @Test func emptyAnswerListIsEmptyMessage() {
+        #expect(QuestionAnswer.flattenToMessage([]).isEmpty)
+    }
+}
+
+// MARK: - Free-text field auto-grow clamp
+
+struct QuestionStepFreeTextHeightTests {
+    private let insets = Constants.Conversation.Composer.textContainerInset * 2
+    private let lineHeight: CGFloat = 20
+
+    @Test func emptyFieldIsOneLineTall() {
+        #expect(QuestionStepView.clampedFreeTextHeight(0, lineHeight: lineHeight)
+            == lineHeight + insets)
+    }
+
+    @Test func wrappedContentGrowsWithItsHeight() {
+        let twoLines = lineHeight * 2 + insets
+        #expect(QuestionStepView.clampedFreeTextHeight(twoLines, lineHeight: lineHeight) == twoLines)
+    }
+
+    @Test func growthCapsAtMaximumLineCount() {
+        let cap = lineHeight * CGFloat(Constants.Conversation.QuestionWizard.freeTextMaximumLineCount)
+            + insets
+        #expect(QuestionStepView.clampedFreeTextHeight(cap * 4, lineHeight: lineHeight) == cap)
+        #expect(Constants.Conversation.QuestionWizard.freeTextMaximumLineCount == 6)
+    }
+}
+
+// MARK: - Wizard footer Next button visibility
+
+struct QuestionWizardShowsNextTests {
+    @Test func intermediateSingleSelectWithoutFreeTextHidesNext() {
+        #expect(!QuestionWizardView.showsNext(isMulti: false, isLast: false, hasFreeText: false))
+    }
+
+    @Test func intermediateSingleSelectWithFreeTextShowsNext() {
+        #expect(QuestionWizardView.showsNext(isMulti: false, isLast: false, hasFreeText: true))
+    }
+
+    @Test func multiSelectAndLastStepsAlwaysShowNext() {
+        #expect(QuestionWizardView.showsNext(isMulti: true, isLast: false, hasFreeText: false))
+        #expect(QuestionWizardView.showsNext(isMulti: false, isLast: true, hasFreeText: false))
+    }
+}

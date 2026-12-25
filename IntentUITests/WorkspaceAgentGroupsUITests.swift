@@ -1,0 +1,125 @@
+import XCTest
+
+nonisolated final class WorkspaceAgentGroupsUITests: XCTestCase {
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        continueAfterFailure = false
+    }
+
+    override func tearDownWithError() throws {
+        continueAfterFailure = true
+        try super.tearDownWithError()
+    }
+
+    @MainActor
+    func testSectionsLoadOnExpansionAndKeepNestedChildrenWithTheirParent() {
+        let app = launch(scenario: "agent-groups")
+        for id in ["child", "grandchild", "background", "orphan", "retired"] {
+            XCTAssertFalse(app.buttons["workspace.agent.groups-" + id].exists)
+        }
+        capture(app, name: "Agent groups collapsed with counts")
+
+        let children = app.buttons["workspace.agents.children.groups-parent"]
+        XCTAssertEqual(children.value as? String, "Collapsed")
+        children.tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-child"].appears(timeout: 15))
+        XCTAssertFalse(app.buttons["workspace.agent.groups-grandchild"].exists)
+        let nested = reveal(app, id: "workspace.agents.children.groups-child")
+        nested.tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-grandchild"].appears(timeout: 15))
+        capture(app, name: "Nested delegated children expanded")
+        reveal(app, id: "workspace.agents.children.groups-parent").tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-child"].disappears(timeout: 15))
+        XCTAssertFalse(app.buttons["workspace.agent.groups-grandchild"].exists)
+
+        reveal(app, id: "workspace.agents.children.groups-parent").tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-child"].appears(timeout: 15))
+        XCTAssertTrue(app.buttons["workspace.agent.groups-grandchild"].appears(timeout: 15))
+        XCTAssertEqual(app.buttons["workspace.agents.children.groups-child"].value as? String, "Expanded")
+        reveal(app, id: "workspace.agents.children.groups-parent").tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-grandchild"].disappears(timeout: 15))
+
+        reveal(app, id: "workspace.agents.background").tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-background"].appears(timeout: 15))
+        XCTAssertFalse(app.buttons["workspace.agent.groups-background-child"].exists)
+        reveal(app, id: "workspace.agents.children.groups-background").tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-background-child"].appears(timeout: 15))
+        capture(app, name: "Background parent and its delegated child")
+        reveal(app, id: "workspace.agents.background").tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-background-child"].disappears(timeout: 15))
+
+        reveal(app, id: "workspace.agents.delegated").tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-orphan"].appears(timeout: 15))
+        XCTAssertTrue(app.buttons["workspace.agent.groups-retired-child"].exists)
+        XCTAssertFalse(app.buttons["workspace.agent.groups-background-child"].exists)
+        reveal(app, id: "workspace.agents.children.groups-orphan").tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-orphan-child"].appears(timeout: 15))
+        capture(app, name: "Orphan parent retains its nested child")
+        reveal(app, id: "workspace.agents.delegated").tap()
+        reveal(app, id: "workspace.agents.retired").tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-retired"].appears(timeout: 15))
+        XCTAssertFalse(app.buttons["workspace.agent.groups-retired-child"].exists)
+        capture(app, name: "Retired section expanded")
+        reveal(app, id: "workspace.agents.retired").tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-retired"].disappears(timeout: 15))
+    }
+
+    @MainActor
+    func testLoadingFailureCanRetryOnlyTheExpandedSection() throws {
+        let gate = FileManager.default.temporaryDirectory.appendingPathComponent("agent-groups-\(UUID().uuidString).trigger")
+        defer { try? FileManager.default.removeItem(at: gate) }
+        let app = launch(scenario: "agent-groups-retry", arguments: ["--demo-agent-group-trigger-file=" + gate.path])
+        let background = reveal(app, id: "workspace.agents.background")
+        background.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["workspace.agents.background.loading"].firstMatch.appears(timeout: 15))
+        capture(app, name: "Background group loading")
+        try Data().write(to: gate)
+        let retry = app.buttons["workspace.agents.background.retry"]
+        XCTAssertTrue(retry.appears(timeout: 15))
+        XCTAssertFalse(app.buttons["workspace.agent.groups-background"].exists)
+        capture(app, name: "Background group failure with retry")
+        retry.tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-background"].appears(timeout: 15))
+        XCTAssertFalse(retry.exists)
+        XCTAssertFalse(app.buttons["workspace.agent.groups-child"].exists)
+        XCTAssertFalse(app.buttons["workspace.agent.groups-orphan"].exists)
+        XCTAssertFalse(app.buttons["workspace.agent.groups-retired"].exists)
+    }
+
+    @MainActor
+    private func launch(scenario: String, arguments: [String] = []) -> XCUIApplication {
+        let app = XCUIApplication.intent()
+        app.launchArguments += ["--demo-data", "--demo-design-scenario=" + scenario] + arguments
+        app.launch()
+        let workspace = app.staticTexts["Workspace agent design"].firstMatch
+        XCTAssertTrue(workspace.appears(timeout: 30))
+        workspace.tap()
+        XCTAssertTrue(app.buttons["workspace.agent.groups-parent"].appears(timeout: 15))
+        return app
+    }
+
+    @MainActor
+    private func reveal(_ app: XCUIApplication, id: String) -> XCUIElement {
+        let element = app.buttons[id]
+        if element.isHittable { return element }
+        for _ in 0..<4 {
+            app.swipeDown()
+            if element.isHittable { return element }
+        }
+        for _ in 0..<8 {
+            app.swipeUp()
+            if element.isHittable { return element }
+        }
+        XCTAssertTrue(element.appears(timeout: 15))
+        XCTAssertTrue(element.isHittable)
+        return element
+    }
+
+    @MainActor
+    private func capture(_ app: XCUIApplication, name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = "agent-group-evidence-" + name + ".png"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}

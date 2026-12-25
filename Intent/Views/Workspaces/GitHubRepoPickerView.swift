@@ -1,0 +1,331 @@
+import SwiftUI
+
+struct GitHubRepoPickerView: View {
+    @ScaledMetric(relativeTo: .title) private var emptyStateIconSize: CGFloat = 48
+    var store: GitHubRepoStore
+    let selectedRepo: GitHubRepo?
+    let onCreateRepository: () -> Void
+    let onSelect: (GitHubRepo) -> Void
+    let onClose: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    @State private var searchText = ""
+    @State private var searchResults: [GitHubRepo] = []
+    @State private var completedSearchQuery: String?
+    @State private var pendingSearchQuery: String?
+    @State private var searchTask: Task<Void, Never>?
+
+    private var suggestions: GitHubRepoSuggestions.Sections {
+        GitHubRepoSuggestions.merged(
+            recentRepos: [selectedRepo].compactMap { $0 } + store.recentRepos,
+            ownRepos: store.ownRepos,
+            searchResults: searchResults,
+            searchQuery: completedSearchQuery,
+            currentQuery: searchText
+        )
+    }
+
+    private var hasAvailableRepos: Bool {
+        selectedRepo != nil || !store.recentRepos.isEmpty || !store.ownRepos.isEmpty
+    }
+
+    private var isInitiallyLoading: Bool {
+        if hasAvailableRepos { return false }
+        if !store.hasCheckedAuth { return store.lastError == nil }
+        return !store.hasLoaded && store.isLoading
+    }
+
+    private var isSearchEnabled: Bool {
+        !isInitiallyLoading && (hasAvailableRepos || (store.hasCheckedAuth && store.isConfigured))
+    }
+
+    var body: some View {
+        CreateWorkspaceSelectionPage(
+            title: "Select Project",
+            titleIdentifier: "creation.repositoryTitle",
+            searchText: $searchText,
+            searchPlaceholder: "Search repositories",
+            searchIdentifier: "creation.repositorySearch",
+            searchButtonShowsBackground: false,
+            isSearchEnabled: isSearchEnabled,
+            isLoading: isInitiallyLoading,
+            headingAction: { newRepositoryButton },
+            leadingAction: {
+                CreateWorkspaceNavigationButton(control: .close, identifier: "creation.close", onAction: onClose)
+            },
+            content: {
+                content
+            }
+        )
+        .task {
+            await store.loadPickerRepositories()
+        }
+        .onChange(of: searchText) { _, newValue in
+            scheduleSearch(for: newValue)
+        }
+    }
+
+    // MARK: - Subviews
+
+    private var newRepositoryButton: some View {
+        Button(action: onCreateRepository) {
+            Image(.addIcon)
+                .resizable()
+                .scaledToFit()
+                .frame(width: Constants.WorkspaceSearch.iconSize, height: Constants.WorkspaceSearch.iconSize)
+                .frame(width: CreateWorkspaceFormStyle.controlHeight, height: CreateWorkspaceFormStyle.controlHeight)
+                .contentShape(.rect)
+        }
+        .buttonStyle(IntentContentButtonStyle())
+        .accessibilityLabel("New Repository")
+        .accessibilityIdentifier("creation.newRepository")
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if hasAvailableRepos {
+            repoList
+        } else if !store.hasCheckedAuth {
+            emptyState
+        } else if !store.isConfigured {
+            notConnectedPlaceholder
+        } else {
+            repoList
+        }
+    }
+
+    private var repoList: some View {
+        let sections = suggestions
+        return VStack(alignment: .leading, spacing: CreateWorkspaceRepoStyle.sectionHeaderSpacing) {
+            if store.isLoading || pendingSearchQuery != nil, sections.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel("Loading repositories")
+                    .foregroundStyle(CreateWorkspaceRepoStyle.secondary(for: colorScheme, contrast: contrast))
+            } else if sections.isEmpty {
+                emptyState
+            } else {
+                LazyVStack(alignment: .leading, spacing: CreateWorkspaceRepoStyle.sectionSpacing) {
+                    if !sections.recents.isEmpty {
+                        repoSection("Recent", repos: sections.recents)
+                    }
+                    if !sections.others.isEmpty {
+                        repoSection("More", repos: sections.others)
+                    }
+                }
+            }
+        }
+    }
+
+    private func repoSection(_ title: LocalizedStringKey, repos: [GitHubRepo]) -> some View {
+        GitHubRepoSection(title: title, repos: repos, selectedRepo: selectedRepo, onSelect: onSelect)
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if let lastError = store.lastError {
+            ContentUnavailableView {
+                Label {
+                    Text("Repositories Unavailable").interFont(Constants.Typography.bodyM.withFace(.semibold))
+                } icon: {
+                    Image(.attentionCircle)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: emptyStateIconSize, height: emptyStateIconSize)
+                }
+            } description: {
+                Text(lastError).interFont(Constants.Typography.bodyS)
+            }
+        } else if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ContentUnavailableView.search
+        } else {
+            ContentUnavailableView {
+                Label {
+                    Text("No Repositories").interFont(Constants.Typography.bodyM.withFace(.semibold))
+                } icon: {
+                    Image(systemName: "folder.badge.questionmark")
+                }
+            } description: {
+                Text("No GitHub repositories are available for your account.").interFont(Constants.Typography.bodyS)
+            }
+        }
+    }
+
+    private var notConnectedPlaceholder: some View {
+        ContentUnavailableView {
+            Label {
+                Text("GitHub Is Not Connected").interFont(Constants.Typography.bodyM.withFace(.semibold))
+            } icon: {
+                Image(systemName: "person.crop.circle.badge.xmark")
+            }
+        } description: {
+            Text("Connect GitHub in the Intent desktop app, then come back and try again.")
+                .interFont(Constants.Typography.bodyS)
+        }
+    }
+
+    // MARK: - Debounced search
+
+    private func scheduleSearch(for text: String) {
+        searchTask?.cancel()
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard store.isConfigured, query.count >= GitHubRepoSuggestions.minSearchQueryLength else {
+            pendingSearchQuery = nil
+            completedSearchQuery = nil
+            searchResults = []
+            return
+        }
+        pendingSearchQuery = query
+        searchTask = Task {
+            try? await Task.sleep(for: Constants.GitHubRepoPicker.searchDebounce)
+            guard !Task.isCancelled, pendingSearchQuery == query else { return }
+            let results = await store.searchRepos(query: query)
+            guard !Task.isCancelled, pendingSearchQuery == query else { return }
+            if case let .results(results) = results {
+                searchResults = results
+                completedSearchQuery = query
+            }
+            pendingSearchQuery = nil
+        }
+    }
+}
+
+private struct GitHubRepoSection: View {
+    let title: LocalizedStringKey
+    let repos: [GitHubRepo]
+    let selectedRepo: GitHubRepo?
+    let onSelect: (GitHubRepo) -> Void
+    @Environment(\.dismissWorkspaceSearch) private var dismissSearch
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: CreateWorkspaceRepoStyle.sectionHeaderSpacing) {
+            Text(title)
+                .interFont(Constants.Typography.eyebrow)
+                .textCase(.uppercase)
+                .tracking(CreateWorkspaceRepoStyle.sectionTracking)
+                .foregroundStyle(CreateWorkspaceRepoStyle.sectionForeground(for: colorScheme, contrast: contrast))
+                .accessibilityAddTraits(.isHeader)
+            LazyVStack(spacing: 0) {
+                ForEach(Array(repos.enumerated()), id: \.element.id) { index, repo in
+                    GitHubRepoRow(repo: repo, isSelected: selectedRepo?.id == repo.id) {
+                        dismissSearch?()
+                        onSelect(repo)
+                    }
+                    .overlay(alignment: .bottom) {
+                        if index + 1 < repos.count,
+                           selectedRepo?.id != repo.id,
+                           selectedRepo?.id != repos[index + 1].id {
+                            CreateWorkspaceRepoStyle.divider(for: colorScheme)
+                                .frame(height: CreateWorkspaceRepoStyle.dividerHeight)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct GitHubRepoRow: View {
+    let repo: GitHubRepo
+    let isSelected: Bool
+    let onSelect: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .body) private var iconSize = CreateWorkspaceRepoStyle.iconSize
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(alignment: .top, spacing: CreateWorkspaceRepoStyle.rowSpacing) {
+                RepoOwnerAvatarView(owner: repo.avatarOwner, size: iconSize, cornerRadius: CreateWorkspaceRepoStyle.avatarRadius)
+                GitHubRepoLabel(repo: repo)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if isSelected {
+                    CreateWorkspaceSelectionMark()
+                }
+            }
+            .padding(CreateWorkspaceFormStyle.pagePadding)
+            .frame(minHeight: CreateWorkspaceRepoStyle.rowMinimumHeight)
+            .background(isSelected ? CreateWorkspaceRepoStyle.card(for: colorScheme) : .clear, in: .rect(cornerRadius: CreateWorkspaceFormStyle.cornerRadius))
+            .contentShape(.rect)
+        }
+        .buttonStyle(IntentContentButtonStyle())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("creation.repository.\(repo.fullName)")
+    }
+}
+
+struct CreateWorkspaceSelectionMark: View {
+    @ScaledMetric(relativeTo: .body) private var iconSize = CreateWorkspaceRepoStyle.iconSize
+
+    var body: some View {
+        Image(.checkCircle)
+            .resizable()
+            .scaledToFit()
+            .frame(width: iconSize, height: iconSize)
+            .foregroundStyle(.white)
+            .clipShape(.rect().inset(by: iconSize * CreateWorkspaceRepoStyle.checkCropRatio))
+            .background(SettingsStyle.connected, in: Circle().inset(
+                by: iconSize * CreateWorkspaceRepoStyle.checkCircleInsetRatio
+            ))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct GitHubRepoLabel: View {
+    let repo: GitHubRepo
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var nameCapHeight = CreateWorkspaceRepoStyle.nameCapHeight
+    @ScaledMetric(relativeTo: .caption) private var fullNameCapHeight = CreateWorkspaceRepoStyle.fullNameCapHeight
+
+    var body: some View {
+        GitHubRepoLabelLayout(capHeights: [nameCapHeight, fullNameCapHeight], spacing: CreateWorkspaceRepoStyle.rowTextSpacing) {
+            Text(repo.name)
+                .interFont(Constants.Typography.bodySEmphasized)
+                .tracking(CreateWorkspaceRepoStyle.nameTracking)
+                .foregroundStyle(CreateWorkspaceRepoStyle.foreground(for: colorScheme))
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : Constants.GitHubRepoPicker.repositoryNameLineLimit)
+            Text(repo.fullName)
+                .interFont(Constants.Typography.subtextXXS)
+                .tracking(CreateWorkspaceRepoStyle.fullNameTracking)
+                .foregroundStyle(CreateWorkspaceRepoStyle.secondary(for: colorScheme, contrast: contrast))
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .truncationMode(.middle)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct GitHubRepoLabelLayout: Layout {
+    let capHeights: [CGFloat]
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
+        let textProposal = ProposedViewSize(width: proposal.width, height: nil)
+        var size = CGSize.zero
+        for (subview, capHeight) in zip(subviews, capHeights) {
+            let dimensions = subview.dimensions(in: textProposal)
+            size.width = max(size.width, dimensions.width)
+            size.height += dimensions[.lastTextBaseline] - dimensions[.firstTextBaseline] + capHeight
+        }
+        size.height += spacing * CGFloat(max(0, subviews.count - 1))
+        return size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
+        let textProposal = ProposedViewSize(width: bounds.width, height: nil)
+        var capTop = bounds.minY
+        for (subview, capHeight) in zip(subviews, capHeights) {
+            let dimensions = subview.dimensions(in: textProposal)
+            let origin = capTop + capHeight - dimensions[.firstTextBaseline]
+            subview.place(at: CGPoint(x: bounds.minX, y: origin), anchor: .topLeading, proposal: textProposal)
+            capTop += dimensions[.lastTextBaseline] - dimensions[.firstTextBaseline]
+                + capHeight + spacing
+        }
+    }
+}

@@ -1,0 +1,208 @@
+@testable import Intent
+import SwiftUI
+import Testing
+
+struct CreateWorkspaceParamsTests {
+    func makeSpecialist(
+        id: String = "implementor",
+        resolvedModel: String? = nil,
+        resolvedProvider: String? = nil
+    ) -> SpecialistInfo {
+        SpecialistInfo(
+            id: id,
+            name: "Implementor",
+            description: "Implements tasks",
+            resolvedModel: resolvedModel,
+            resolvedProvider: resolvedProvider
+        )
+    }
+
+    func makeModel(id: String = "sonnet4.5", provider: String = "auggie") -> ModelInfo {
+        ModelInfo(id: id, name: "\(id) (balanced)", provider: provider)
+    }
+
+    func makeProvider(
+        id: String = "auggie",
+        authenticated: ProviderAuthentication = .signedIn
+    ) -> ProviderInfo {
+        ProviderInfo(id: id, authenticated: authenticated)
+    }
+
+    func buildParams(
+        baseRef: String = "main",
+        specialist: SpecialistInfo? = nil,
+        provider: ProviderInfo? = nil,
+        model: ModelInfo? = nil,
+        message: String = "",
+        reasoningEffort: String? = nil
+    ) -> [String: Any] {
+        CreateWorkspaceView.buildCreateWorkspaceParams(
+            githubUrl: "https://github.com/intent-hq/intentd",
+            baseRef: baseRef,
+            idempotencyKey: "key-123",
+            initialAgent: .init(
+                specialist: specialist,
+                provider: provider,
+                model: model,
+                message: message,
+                reasoningEffort: reasoningEffort
+            )
+        )
+    }
+
+    // MARK: - agentId regression (agent IDs are server-assigned)
+
+    @Test func initialAgentOmitsAgentIdWithMessageOnly() throws {
+        let params = buildParams(message: "Just a prompt")
+        let initialAgent = try #require(params["initialAgent"] as? [String: Any])
+        #expect(initialAgent["agentId"] == nil)
+        #expect(initialAgent["prompt"] as? String == "Just a prompt")
+    }
+
+    // MARK: - Base params (githubUrl-based cache-hydrated creation)
+
+    @Test func baseParamsAlwaysPresent() {
+        let params = buildParams()
+        #expect(params["githubUrl"] as? String == "https://github.com/intent-hq/intentd")
+        #expect(params["baseRef"] as? String == "main")
+        #expect(params["idempotencyKey"] as? String == "key-123")
+    }
+
+    @Test func localPathParamsOmitted() {
+        let params = buildParams()
+        #expect(params["repositoryPath"] == nil)
+        #expect(params["clonePath"] == nil)
+    }
+
+    @Test func createRequestTimeoutMatchesCloudlandsFe() {
+        #expect(CreateWorkspaceView.createRequestTimeout == 120)
+        #expect(CreateWorkspaceView.createRequestTimeout > ConnectionManager.defaultRequestTimeout)
+    }
+
+    @Test func noInitialAgentWithoutSpecialistModelOrMessage() {
+        let params = buildParams(message: "   \n  ")
+        #expect(params["initialAgent"] == nil)
+    }
+
+    // MARK: - Optional message (creation without a prompt, matching cloudlands-fe)
+
+    @Test func promptOmittedWithSpecialistAndEmptyMessage() throws {
+        let params = buildParams(specialist: makeSpecialist(), message: "")
+        let initialAgent = try #require(params["initialAgent"] as? [String: Any])
+        #expect(initialAgent["specialist"] as? String == "implementor")
+        #expect(initialAgent["prompt"] == nil)
+    }
+
+    @Test func promptOmittedWithModelPickAndWhitespaceMessage() throws {
+        let params = buildParams(model: makeModel(id: "opus4.6"), message: "  \n ")
+        let initialAgent = try #require(params["initialAgent"] as? [String: Any])
+        #expect(initialAgent["model"] as? String == "opus4.6")
+        #expect(initialAgent["prompt"] == nil)
+    }
+
+    @Test func creationContextCarriesRepositoryIntoBranchAndFinalSteps() {
+        let repository = "intent-hq/a-repository-name-that-needs-room-to-wrap"
+        let branch = "feature/a-long-branch-name-that-must-remain-complete"
+        #expect(
+            CreateWorkspaceView.creationContextRows(repositoryFullName: repository) == [
+                .init(label: "Repository", value: repository)
+            ]
+        )
+        #expect(
+            CreateWorkspaceView.creationContextRows(
+                repositoryFullName: repository,
+                branch: branch
+            ) == [
+                .init(label: "Repository", value: repository),
+                .init(label: "Branch", value: branch)
+            ]
+        )
+    }
+
+    @Test func creationFormReflowsAtAccessibilitySizes() {
+        #expect(!CreateWorkspaceView.usesExpandedFormLayout(for: .xxxLarge))
+        #expect(CreateWorkspaceView.usesExpandedFormLayout(for: .accessibility1))
+        #expect(CreateWorkspaceView.usesExpandedFormLayout(for: .accessibility5))
+    }
+
+    // MARK: - Specialist / prompt / model behavior
+
+    @Test func specialistIdAndTrimmedPromptCarried() throws {
+        let params = buildParams(specialist: makeSpecialist(id: "verifier"), message: "  Review the diff  ")
+        let initialAgent = try #require(params["initialAgent"] as? [String: Any])
+        #expect(initialAgent["specialist"] as? String == "verifier")
+        #expect(initialAgent["prompt"] as? String == "Review the diff")
+    }
+
+    @Test func modelSentWhenNoSpecialist() throws {
+        let params = buildParams(model: makeModel(id: "opus4.6"))
+        let initialAgent = try #require(params["initialAgent"] as? [String: Any])
+        #expect(initialAgent["model"] as? String == "opus4.6")
+        #expect(initialAgent["specialist"] == nil)
+    }
+
+    // MARK: - Reasoning contract (protocol §5.1 / §5.30)
+
+    @Test(arguments: [false, true])
+    func autoReasoningOmitsOverrideAndPreservesModelDefault(explicitModel: Bool) throws {
+        let params = buildParams(
+            specialist: makeSpecialist(resolvedModel: "sonnet4.5", resolvedProvider: "auggie"),
+            provider: makeProvider(),
+            model: explicitModel ? makeModel() : nil
+        )
+        let agent = try #require(params["initialAgent"] as? [String: Any])
+        #expect(agent["reasoningEffort"] == nil)
+        #expect(agent["model"] as? String == (explicitModel ? "sonnet4.5" : nil))
+    }
+
+    @Test func explicitReasoningIsSentWithoutChangingOtherCreationFields() throws {
+        let params = buildParams(
+            specialist: makeSpecialist(),
+            provider: makeProvider(),
+            model: makeModel(),
+            message: "  Plan the work  ",
+            reasoningEffort: "future-level"
+        )
+        let agent = try #require(params["initialAgent"] as? [String: Any])
+        #expect(agent as? [String: String] == [
+            "specialist": "implementor", "provider": "auggie", "model": "sonnet4.5",
+            "prompt": "Plan the work", "reasoningEffort": "future-level"
+        ])
+        #expect(params["idempotencyKey"] as? String == "key-123")
+    }
+
+    // MARK: - Provider emission/omission
+
+    @Test func enabledAuggieOverridesDifferentSpecialistProvider() throws {
+        let params = buildParams(
+            specialist: makeSpecialist(resolvedProvider: "codex"), provider: makeProvider(id: "auggie")
+        )
+        let initialAgent = try #require(params["initialAgent"] as? [String: Any])
+        #expect(initialAgent["provider"] as? String == "auggie")
+        let providerOnly = buildParams(provider: makeProvider(id: "auggie"))
+        #expect((providerOnly["initialAgent"] as? [String: Any])?["provider"] as? String == "auggie")
+    }
+
+    @Test func auggieSentExplicitlyWithDaemonDefaultModel() throws {
+        let params = buildParams(
+            specialist: makeSpecialist(resolvedModel: "sonnet4.5", resolvedProvider: "auggie"),
+            provider: makeProvider(id: "auggie"),
+            model: nil,
+            message: "Do the thing"
+        )
+        let initialAgent = try #require(params["initialAgent"] as? [String: Any])
+        #expect(initialAgent["provider"] as? String == "auggie")
+        #expect(initialAgent["model"] == nil)
+    }
+
+    @Test func nilProviderOmitsProviderOnWire() throws {
+        let params = buildParams(
+            specialist: makeSpecialist(),
+            provider: nil,
+            model: makeModel(id: "sonnet4.5")
+        )
+        let initialAgent = try #require(params["initialAgent"] as? [String: Any])
+        #expect(initialAgent["provider"] == nil)
+        #expect(initialAgent["model"] as? String == "sonnet4.5")
+    }
+}

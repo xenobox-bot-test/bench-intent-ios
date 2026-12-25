@@ -1,0 +1,208 @@
+import UIKit
+import XCTest
+
+nonisolated final class WorkspaceComposerUITests: XCTestCase {
+    private enum Fixture {
+        static let timeout: TimeInterval = 15
+        static let minimumTapTarget: CGFloat = 44
+        static let workspace = "Workspace agent design"
+        static let agent = "Continue Spec Writer"
+        static let monitor = "monitoredPr.demo-design-pr-56"
+    }
+
+    @MainActor
+    func testTranscriptTapDismissesKeyboardAndPreservesDraft() throws {
+        let app = launch(scenario: "composer")
+        let composer = app.textViews["composer.textView"]
+        let keyboard = app.keyboards.firstMatch
+        assertRestingComposerPlacement(in: app, composer: composer)
+        composer.tap()
+        composer.typeText("Keep this unsent draft")
+        XCTAssertTrue(keyboard.appears(timeout: Fixture.timeout))
+        attachComposerGeometry(in: app, composer: composer, state: "keyboard visible")
+        let transcript = app.scrollViews["transcript.scrollView"]
+        transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5)).tap()
+
+        let dismissed = keyboard.disappears(timeout: Fixture.timeout)
+        let composerFocused = try XCTUnwrap(composer.value(forKey: "hasKeyboardFocus") as? Bool)
+        XCTAssertTrue(dismissed, "A transcript tap must dismiss the keyboard; composer focus: \(composerFocused)")
+        XCTAssertFalse(composerFocused)
+        XCTAssertEqual(composer.value as? String, "Keep this unsent draft")
+        attachComposerGeometry(in: app, composer: composer, state: "keyboard dismissed")
+        let reopened = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true"), object: keyboard)
+        reopened.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [reopened], timeout: 2), .completed)
+
+        composer.tap()
+        XCTAssertTrue(keyboard.appears(timeout: Fixture.timeout), "An explicit tap must still focus the editor")
+        XCTAssertEqual(composer.value as? String, "Keep this unsent draft")
+    }
+
+    @MainActor
+    func testMultilineSendAndStopPreserveAnInProgressDraft() {
+        let app = launch(scenario: "composer")
+        let composer = app.textViews["composer.textView"]
+        let send = app.buttons["composer.send"]
+        let stop = app.buttons["composer.stop"]
+        XCTAssertFalse(send.exists, "The empty composer has no send action")
+        XCTAssertFalse(stop.exists)
+
+        composer.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.appears(timeout: Fixture.timeout))
+        let message = "Make the logo bigger\nand keep its proportions"
+        enterMultilineMessage(message, into: composer, in: app)
+        let typedMessage = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == %@", message), object: composer
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [typedMessage], timeout: Fixture.timeout), .completed)
+        XCTAssertEqual(composer.value as? String, message, "The multiline draft must remain unsent until the send button is tapped")
+        XCTAssertTrue(send.appears(timeout: Fixture.timeout))
+        assertReachable(send, in: app)
+        send.tap()
+
+        XCTAssertTrue(stop.appears(timeout: Fixture.timeout), "The actual send starts a streaming response")
+        XCTAssertEqual(composer.value as? String, "")
+        let sentMessage = app.scrollViews["transcript.scrollView"].staticTexts
+            .matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Make the logo bigger", "keep its proportions"))
+            .firstMatch
+        XCTAssertTrue(sentMessage.appears(timeout: Fixture.timeout))
+        assertSendDismissesKeyboard(in: app, sentMessage: sentMessage)
+
+        let draft = "Keep this draft while stopping"
+        composer.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.appears(timeout: Fixture.timeout), "Tapping the composer must reopen the keyboard")
+        XCTAssertEqual(composer.value(forKey: "hasKeyboardFocus") as? Bool, true)
+        composer.typeText(draft)
+        XCTAssertTrue(send.appears(timeout: Fixture.timeout))
+        assertReachable(send, in: app)
+        assertReachable(stop, in: app)
+        assertReachable(app.buttons["composer.attachment"], in: app)
+        stop.tap()
+        XCTAssertTrue(stop.disappears(timeout: Fixture.timeout))
+        XCTAssertEqual(composer.value as? String, draft, "Stop must not consume the next message")
+        XCTAssertTrue(send.isEnabled)
+    }
+
+    @MainActor
+    private func enterMultilineMessage(_ message: String, into composer: XCUIElement, in app: XCUIApplication) {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            UIPasteboard.general.string = message
+            defer { UIPasteboard.general.items = [] }
+            pasteClipboard(into: composer, in: app)
+        } else {
+            composer.typeText(message)
+        }
+    }
+
+    @MainActor
+    private func assertSendDismissesKeyboard(in app: XCUIApplication, sentMessage: XCUIElement) {
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.disappears(timeout: Fixture.timeout), "Sending must dismiss the keyboard")
+        let composer = app.textViews["composer.textView"]
+        XCTAssertEqual(composer.value(forKey: "hasKeyboardFocus") as? Bool, false, "Sending must leave the composer unfocused")
+        let transcript = app.scrollViews["transcript.scrollView"]
+        let opened = OpenConversation(lastMessage: sentMessage, goToEnd: app.buttons["transcript.goToEnd"], transcript: transcript)
+        assertAtEnd(.thinkingIndicator(in: app), in: opened, context: "after sending and closing the keyboard")
+        XCTAssertTrue(isVisible(sentMessage, in: transcript), "The sent message must remain visible without scrolling")
+        let reopened = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true"), object: keyboard)
+        reopened.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [reopened], timeout: 2), .completed, "The keyboard must stay closed until the composer is tapped")
+        XCTAssertEqual(composer.value(forKey: "hasKeyboardFocus") as? Bool, false)
+    }
+
+    @MainActor
+    func testNativePasteKeepsTextAndImageDraft() {
+        let app = launch(scenario: "composer")
+        let composer = app.textViews["composer.textView"]
+        composer.tap()
+        UIPasteboard.general.string = "Keep this draft"
+        defer { UIPasteboard.general.items = [] }
+        pasteClipboard(into: composer, in: app)
+        XCTAssertEqual(composer.value as? String, "Keep this draft")
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 30))
+        UIPasteboard.general.image = renderer.image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 40, height: 30))
+        }
+        pasteClipboard(into: composer, in: app)
+        let remove = app.buttons["Remove image 1"]
+        XCTAssertTrue(remove.appears(timeout: Fixture.timeout))
+        XCTAssertEqual(composer.value as? String, "Keep this draft")
+        XCTAssertTrue(app.buttons["composer.send"].isEnabled)
+        remove.tap()
+        XCTAssertTrue(remove.disappears(timeout: Fixture.timeout))
+        XCTAssertEqual(composer.value as? String, "Keep this draft")
+    }
+
+    @MainActor
+    private func pasteClipboard(into editor: XCUIElement, in app: XCUIApplication) {
+        editor.press(forDuration: 1.2)
+        let paste = app.menuItems["Paste"]
+        XCTAssertTrue(paste.appears(timeout: Fixture.timeout))
+        paste.tap()
+        let allowPaste = app.alerts.buttons["Allow Paste"]
+        if allowPaste.appears(timeout: 2) { allowPaste.tap() }
+    }
+
+    @MainActor
+    private func launch(scenario: String, accessibleText: Bool = false) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication.intent()
+        app.launchArguments += ["--demo-data", "--demo-design-scenario=\(scenario)"]
+        if accessibleText {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        }
+        app.launch()
+        let workspace = app.staticTexts[Fixture.workspace].firstMatch
+        XCTAssertTrue(workspace.appears(timeout: Fixture.timeout))
+        workspace.tap()
+        XCTAssertTrue(app.buttons["Context"].appears(timeout: Fixture.timeout))
+        let agent = app.staticTexts[Fixture.agent].firstMatch
+        XCTAssertTrue(agent.appears(timeout: Fixture.timeout))
+        agent.tap()
+        XCTAssertTrue(app.textViews["composer.textView"].appears(timeout: Fixture.timeout))
+        return app
+    }
+
+    @MainActor
+    private func assertReachable(_ control: XCUIElement, in app: XCUIApplication) {
+        XCTAssertTrue(control.isHittable, control.debugDescription)
+        assertTapTargetGeometry(control, in: app)
+    }
+
+    @MainActor
+    private func assertRestingComposerPlacement(in app: XCUIApplication, composer: XCUIElement) {
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        XCTAssertTrue(composer.isHittable)
+        let launcher = app.buttons["intent.menu.open"]
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Workspace composer resting placement"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        attachComposerGeometry(in: app, composer: composer, state: "resting")
+        if ProcessInfo.processInfo.environment["INTENT_UITEST_VERTICAL_BAR"] == "1" {
+            XCTAssertTrue(launcher.exists)
+            XCTAssertEqual(launcher.frame.width, 48, accuracy: 1, "The test must run with the Duo rail")
+            XCTAssertGreaterThan(launcher.frame.minX, composer.frame.maxX)
+            XCTAssertEqual(composer.frame.midY, launcher.frame.midY, accuracy: 1, "Duo's message field and Intent button must share a vertical center")
+        }
+    }
+
+    @MainActor
+    private func attachComposerGeometry(in app: XCUIApplication, composer: XCUIElement, state: String) {
+        let launcher = app.buttons["intent.menu.open"]
+        let keyboard = app.keyboards.firstMatch
+        let geometry = XCTAttachment(string: "composer=\(composer.frame) launcher=\(launcher.exists ? launcher.frame : .zero) keyboard=\(keyboard.exists ? keyboard.frame : .zero)")
+        geometry.name = "Workspace composer \(state) geometry"
+        geometry.lifetime = .keepAlways
+        add(geometry)
+    }
+
+    @MainActor
+    private func assertTapTargetGeometry(_ control: XCUIElement, in app: XCUIApplication) {
+        let frame = control.frame
+        XCTAssertGreaterThanOrEqual(frame.maxX.nextUp, frame.minX + Fixture.minimumTapTarget)
+        XCTAssertGreaterThanOrEqual(frame.maxY.nextUp, frame.minY + Fixture.minimumTapTarget)
+        XCTAssertTrue(app.frame.contains(control.frame), "Control must not be clipped by the viewport")
+    }
+}

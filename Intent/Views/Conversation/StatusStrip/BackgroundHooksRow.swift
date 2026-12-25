@@ -1,0 +1,161 @@
+import SwiftUI
+
+struct BackgroundHooksRow: View {
+    let viewModel: ConversationViewModel
+    private let hookStore: BackgroundHookStore
+    @Environment(\.colorScheme) var colorScheme
+    @ScaledMetric(relativeTo: .caption2) private var iconSize: CGFloat = 11
+
+    private typealias Layout = Constants.Conversation.StatusStrip.BackgroundHooks
+
+    init(viewModel: ConversationViewModel, hookStore: BackgroundHookStore) {
+        self.viewModel = viewModel
+        self.hookStore = hookStore
+    }
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: Constants.Conversation.StatusStrip.contentSpacing) {
+                Image(.bolt1)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: iconSize, height: iconSize)
+                    .foregroundStyle(Theme.mutedForeground(for: colorScheme))
+                    .accessibilityHidden(true)
+                Text("Running hooks")
+                    .interFont(Constants.Typography.subtextXXS.withFace(.medium))
+                    .foregroundStyle(Theme.mutedForeground(for: colorScheme))
+
+                if hookStore.error != nil {
+                    retryButton
+                }
+
+                ForEach(hookStore.activeHooks.filter { $0.agentId == viewModel.agentId }) { hook in
+                    hookChip(hook)
+                }
+            }
+            .padding(.horizontal, Constants.Conversation.StatusStrip.horizontalPadding)
+            .padding(.vertical, Constants.Conversation.StatusStrip.verticalPadding)
+        }
+        .scrollIndicators(.hidden)
+        .background(Theme.card(for: colorScheme).opacity(viewModel.showsLoadingState ? 0 : Constants.Conversation.StatusStrip.backgroundOpacity))
+        .opacity(Constants.Conversation.StatusStrip.contentOpacity)
+    }
+
+    // MARK: - Chip
+
+    private var retryButton: some View {
+        Button {
+            Task { await hookStore.refetch() }
+        } label: {
+            Label {
+                Text("Status unavailable · Retry")
+            } icon: {
+                Image(.attentionCircle)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: iconSize, height: iconSize)
+            }
+        }
+        .buttonStyle(IntentContentButtonStyle())
+        .font(.caption2)
+        .accessibilityLabel("Hooks may be out of date. Retry refresh")
+    }
+
+    @ViewBuilder
+    private func hookChip(_ hook: BackgroundHook) -> some View {
+        Menu {
+            ForEach(Array(Self.detailLines(hook).enumerated()), id: \.offset) { _, line in
+                Text(line)
+            }
+            Divider()
+            Button {
+                Task { await hookStore.runNow(hookId: hook.hookId) }
+            } label: {
+                Label("Run now", image: "Play")
+            }
+            .disabled(hook.state == .running)
+            .disabledWhileReadOnly()
+            Button(role: .destructive) {
+                Task { await hookStore.cancel(hookId: hook.hookId) }
+            } label: {
+                Label("Cancel hook", image: "Close")
+            }
+            .disabledWhileReadOnly()
+        } label: {
+            chipLabel(hook)
+        }
+        .buttonStyle(IntentContentButtonStyle())
+    }
+
+    @ViewBuilder
+    private func chipLabel(_ hook: BackgroundHook) -> some View {
+        HStack(spacing: Constants.Conversation.StatusStrip.chipSpacing) {
+            Text(truncatedName(hook.name))
+                .interFont(Constants.Typography.subtextXXS)
+                .lineLimit(1)
+            if hook.perpetual {
+                Image(.clockwiseArrow)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: Layout.repeatIconFontSize, height: Layout.repeatIconFontSize)
+                    .accessibilityLabel("Repeating hook")
+            }
+            if hook.state == .running {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+        }
+        .foregroundStyle(Theme.mutedForeground(for: colorScheme))
+        .padding(.horizontal, Constants.Conversation.StatusStrip.chipHorizontalPadding)
+        .padding(.top, Layout.chipTopPadding)
+        .padding(.bottom, Layout.chipBottomPadding)
+        .background(Theme.muted(for: colorScheme).opacity(Layout.chipBackgroundOpacity))
+        .overlay(alignment: .bottom) {
+            if hook.state == .scheduled, let nextRunAt = hook.nextRunAt {
+                HookTimeBar(
+                    nextRunAt: nextRunAt,
+                    delayMs: hook.delayMs,
+                    color: Theme.mutedForeground(for: colorScheme).opacity(Layout.timeBarOpacity)
+                )
+                .frame(height: Layout.timeBarHeight)
+                .id(nextRunAt)
+                .padding(.horizontal, Layout.timeBarHorizontalInset)
+                .padding(.bottom, Layout.timeBarBottomInset)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: Constants.Conversation.StatusStrip.chipCornerRadius))
+        .overlay(
+            RoundedRectangle(cornerRadius: Constants.Conversation.StatusStrip.chipCornerRadius)
+                .strokeBorder(
+                    Theme.border(for: colorScheme).opacity(Constants.Conversation.StatusStrip.chipBorderOpacity),
+                    lineWidth: Constants.Conversation.StatusStrip.chipBorderWidth
+                )
+        )
+    }
+
+    private func truncatedName(_ name: String) -> String {
+        if name.count <= Layout.nameMaxLength { return name }
+        return name.prefix(Layout.nameMaxLength) + "…"
+    }
+
+    // MARK: - Display helpers (pure, unit-tested)
+
+    static func detailLines(_ hook: BackgroundHook, now: Date = Date()) -> [String] {
+        var lines = ["\(hook.name) — \(stateLabel(hook))"]
+        if let next = ISO8601DateFormatter.lenientDate(from: hook.nextRunAt) {
+            lines.append("Next run: in \(DurationFormat.compact(next.timeIntervalSince(now)))")
+        }
+        if let expires = ISO8601DateFormatter.lenientDate(from: hook.expiresAt) {
+            lines.append("TTL: expires in \(DurationFormat.compact(expires.timeIntervalSince(now)))")
+        }
+        if let lastError = hook.lastError, !lastError.isEmpty {
+            lines.append("Last error: \(lastError)")
+        }
+        return lines
+    }
+
+    static func stateLabel(_ hook: BackgroundHook) -> String {
+        hook.state == .running ? "Running" : "Scheduled"
+    }
+}

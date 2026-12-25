@@ -1,0 +1,78 @@
+import Foundation
+@testable import Intent
+import Lottie
+import SwiftUI
+import Testing
+import UIKit
+
+@MainActor
+@Suite(.serialized)
+struct SplashAnimationTests {
+    @Test func defaultPlaybackPreservesTwistThenPulse() throws {
+        let animation = try #require(SplashAnimation())
+        let intro = animation.frame(at: animation.twist.duration / 2, animated: true)
+        #expect(intro.animation === animation.twist)
+        #expect(abs(intro.frame - (animation.twist.startFrame + animation.twist.endFrame) / 2) < 1e-6)
+
+        for cycle in [0, 1, 4] {
+            let elapsed = animation.twist.duration + Double(cycle) * animation.pulse.duration
+            let sample = animation.frame(at: elapsed, animated: true)
+            #expect(sample.animation === animation.pulse)
+            #expect(abs(sample.frame - animation.pulse.startFrame) < 1e-6)
+        }
+    }
+
+    @Test(arguments: [-1.0, Double.infinity, Double.nan])
+    func invalidTimesStartAtTheFirstFrame(elapsed: TimeInterval) throws {
+        let animation = try #require(SplashAnimation())
+        let sample = animation.frame(at: elapsed, animated: true)
+        #expect(sample.animation === animation.twist)
+        #expect(sample.frame == animation.twist.startFrame)
+    }
+
+    @Test func disabledAnimationAlwaysShowsTheCompleteMark() throws {
+        let animation = try #require(SplashAnimation())
+        for elapsed in [0, 0.5, 20] {
+            let sample = animation.frame(at: elapsed, animated: false)
+            #expect(sample.animation === animation.pulse)
+            #expect(sample.frame == animation.pulse.startFrame)
+        }
+    }
+
+    @Test(arguments: [ColorScheme.light, .dark], [SplashBackground.Style.launch, .projectSwitch])
+    func sharedBackgroundFillsBothAppearancesAndPreservesLightArtwork(scheme: ColorScheme, style: SplashBackground.Style) throws {
+        let renderer = ImageRenderer(content: SplashBackground(style: style)
+            .frame(width: 4, height: 100)
+            .environment(\.colorScheme, scheme))
+        let image = try #require(renderer.cgImage)
+        let pixels = try backgroundPixels(image)
+        #expect(pixels.allSatisfy { $0[3] == 255 }, "The background must fill the proposed size")
+        guard scheme == .light else { return }
+        let expected = [[243, 242, 241], [231, 245, 115]]
+        for color in expected {
+            #expect(pixels.contains { pixel in
+                zip(pixel.prefix(3), color).allSatisfy { abs($0 - $1) <= 3 }
+            })
+        }
+    }
+
+    private func backgroundPixels(_ image: CGImage) throws -> [[Int]] {
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        try bytes.withUnsafeMutableBytes { buffer in
+            let context = try #require(CGContext(
+                data: buffer.baseAddress,
+                width: image.width,
+                height: image.height,
+                bitsPerComponent: 8,
+                bytesPerRow: image.width * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        }
+        return stride(from: 0, to: bytes.count, by: 4).map { index in
+            Array(bytes[index..<(index + 4)]).map(Int.init)
+        }
+    }
+}
