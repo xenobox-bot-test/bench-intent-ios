@@ -10,7 +10,7 @@ enum ConversationConstants {
     }
 
     enum Message {
-        static let contextPreviewLineLimit = 25
+        static let contextPreviewLineLimit = 26
     }
 
     enum Composer {
