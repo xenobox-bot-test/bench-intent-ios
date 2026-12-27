@@ -1,0 +1,35 @@
+name: QA reusable
+
+on:
+  push:
+    branches: [qa-events-parity-10-reuse]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Make the artifact
+        run: |
+          mkdir out
+          echo "$GITHUB_RUN_ID from $RUNNER_OS" > out/payload.txt
+          cat out/payload.txt
+      - name: Upload the artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-output
+          path: out
+          retention-days: 1
+          if-no-files-found: error
+
+  mac:
+    name: Mac
+    needs: linux
+    uses: ./.github/workflows/qa-reuse-mac.yml
+    with:
+      artifact: linux-output
+      expected: ${{ github.run_id }} from Linux

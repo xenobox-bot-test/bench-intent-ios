@@ -1,0 +1,58 @@
+name: QA reusable Mac
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        type: string
+        required: true
+      expected:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Download the Linux artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact }}
+          path: from-linux
+
+      - name: Check the Linux artifact
+        env:
+          EXPECTED: ${{ inputs.expected }}
+        run: |
+          test "$(cat from-linux/payload.txt)" = "$EXPECTED"
+          echo "QA_ARTIFACT matched=$EXPECTED"
+
+      - name: Repository disk facts
+        run: |
+          mount | grep -v -E 'devfs|autofs|/System/Volumes' || true
+          readlink "$HOME/Library/Developer/Xcode/DerivedData" || echo 'DerivedData is not a link'
+          python3 - <<'PY'
+          import json, os
+          path = os.path.expanduser('~/.xenoci-repo-disk/state.json')
+          if not os.path.exists(path):
+              print('QA_DISK attached=no')
+          else:
+              lease = json.load(open(path)).get('lease') or {}
+              print('QA_DISK attached=yes mode=%s generation=%s' % (lease.get('mode'), lease.get('generation')))
+          PY
+
+      - name: Xcode version
+        run: xcodebuild -version
+
+      - name: Short Swift build
+        working-directory: qa-probe
+        run: |
+          swift build
+          "$(swift build --show-bin-path)/qa-probe" "$GITHUB_EVENT_NAME"

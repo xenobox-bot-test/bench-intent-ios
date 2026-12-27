@@ -1,0 +1,40 @@
+name: QA approval
+
+on:
+  push:
+    branches: [qa-events-parity-10-approval]
+
+permissions:
+  contents: read
+
+jobs:
+  approved-mac:
+    name: Approved Mac
+    runs-on: xenobox-macos-latest
+    environment: qa-approval-parity-10
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Repository disk facts
+        run: |
+          mount | grep -v -E 'devfs|autofs|/System/Volumes' || true
+          readlink "$HOME/Library/Developer/Xcode/DerivedData" || echo 'DerivedData is not a link'
+          python3 - <<'PY'
+          import json, os
+          path = os.path.expanduser('~/.xenoci-repo-disk/state.json')
+          if not os.path.exists(path):
+              print('QA_DISK attached=no')
+          else:
+              lease = json.load(open(path)).get('lease') or {}
+              print('QA_DISK attached=yes mode=%s generation=%s' % (lease.get('mode'), lease.get('generation')))
+          PY
+
+      - name: Xcode version
+        run: xcodebuild -version
+
+      - name: Short Swift build
+        working-directory: qa-probe
+        run: |
+          swift build
+          "$(swift build --show-bin-path)/qa-probe" "$GITHUB_EVENT_NAME"
