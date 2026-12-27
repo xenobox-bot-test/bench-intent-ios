@@ -1,0 +1,14 @@
+name: QA claims
+on:
+  push:
+    branches: ['qa-claims-*']
+permissions: {}
+jobs:
+  go:
+    strategy:
+      matrix:
+        n: [1, 2]
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 3
+    steps:
+      - run: echo ok
