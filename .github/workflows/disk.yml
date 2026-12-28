@@ -11,3 +11,6 @@ jobs:
       - run: swift package describe > /dev/null; ls -ld .build; python3 .github/changed.py before; du -sh /tmp/kept
       - run: swift build && swift test 2>&1 | tail -5
       - run: python3 .github/changed.py after
+      - run: |
+          N=$HOME/actions-runner/externals/node24/bin/node; [ -x "$N" ] || N=node
+          "$N" .github/pack.mjs
