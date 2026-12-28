@@ -1,0 +1,13 @@
+name: disk writes
+on:
+  push:
+    branches: ['qa-disk-writes-**']
+jobs:
+  build:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 .github/changed.py before
+      - run: swift build && swift test 2>&1 | tail -5
+      - run: python3 .github/changed.py after
