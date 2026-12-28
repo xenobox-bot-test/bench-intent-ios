@@ -1,0 +1,21 @@
+name: disk check
+on:
+  push:
+    branches: ['qa-s01-*']
+permissions:
+  contents: read
+jobs:
+  one:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "RESULT found=$(find ~/Library/Developer/Xcode/DerivedData -type f 2>/dev/null | wc -l | tr -d " ")"
+      - run: xcodebuild -project Hello.xcodeproj -scheme Hello -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build | tail -3
+  two:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "RESULT found=$(find ~/Library/Developer/Xcode/DerivedData -type f 2>/dev/null | wc -l | tr -d " ")"
+      - run: xcodebuild -project Hello.xcodeproj -scheme Hello -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build | tail -3
