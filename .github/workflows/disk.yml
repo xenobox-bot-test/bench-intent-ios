@@ -8,6 +8,4 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: swift package describe > /dev/null; ls -ld .build; python3 .github/changed.py before; du -sh /tmp/kept
-      - run: swift build && swift test 2>&1 | tail -5
-      - run: python3 .github/changed.py after
+      - run: bash .github/apfs.sh
