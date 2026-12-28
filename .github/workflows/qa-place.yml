@@ -1,0 +1,31 @@
+name: qa placement
+on:
+  push:
+    branches: ['qa-place-*']
+permissions:
+  contents: read
+jobs:
+  pinned-env:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { n: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version; xcodebuild -project Hello.xcodeproj -scheme Hello -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+  pinned-select:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { n: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo xcode-select -s /Applications/Xcode_27.1.app
+      - run: xcodebuild -version; xcodebuild -project Hello.xcodeproj -scheme Hello -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+  watch:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    strategy: { fail-fast: false, max-parallel: 1, matrix: { n: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version; xcodebuild -project Hello.xcodeproj -scheme Hello -destination 'generic/platform=watchOS' CODE_SIGNING_ALLOWED=NO build
