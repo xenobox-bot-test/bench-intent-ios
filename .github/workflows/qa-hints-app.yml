@@ -1,0 +1,22 @@
+name: QA unsupported platform hints app
+on:
+  push:
+    branches: ['qa-hints-app-*']
+permissions:
+  contents: read
+jobs:
+  hint:
+    name: ${{ matrix.case }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - case: x270-watch-archive
+            run: "ls -ld /Applications/Xcode_27.*; DEVELOPER_DIR=/Applications/Xcode_27.0.app/Contents/Developer xcodebuild -project Hello.xcodeproj -scheme Hello -sdk watchos -archivePath out/Hello archive"
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: ${{ matrix.run }}

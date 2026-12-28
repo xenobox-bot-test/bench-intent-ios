@@ -1,0 +1,14 @@
+// !$*UTF8*$!
+{archiveVersion = 1; classes = {}; objectVersion = 77; objects = {
+A1 = {isa = PBXProject; attributes = {LastUpgradeCheck = 2700; }; buildConfigurationList = A7; compatibilityVersion = "Xcode 15.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base, ); mainGroup = A2; projectDirPath = ""; projectRoot = ""; targets = (A5, ); };
+A2 = {isa = PBXGroup; children = (A3, A4, ); sourceTree = "<group>"; };
+A3 = {isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
+A4 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Hello.app; sourceTree = BUILT_PRODUCTS_DIR; };
+A5 = {isa = PBXNativeTarget; buildConfigurationList = A8; buildPhases = (A6, A9, ); buildRules = (); dependencies = (); fileSystemSynchronizedGroups = (A3, ); name = Hello; productName = Hello; productReference = A4; productType = "com.apple.product-type.application"; };
+A6 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+A9 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+A7 = {isa = XCConfigurationList; buildConfigurations = (B1, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+A8 = {isa = XCConfigurationList; buildConfigurations = (B2, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+B1 = {isa = XCBuildConfiguration; buildSettings = {SWIFT_VERSION = 5.0; }; name = Release; };
+B2 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = dev.xenobox.qa.hello; PRODUCT_NAME = Hello; SDKROOT = auto; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator appletvos appletvsimulator watchos watchsimulator xros xrsimulator"; TARGETED_DEVICE_FAMILY = "1,2,3,4,7"; }; name = Release; };
+}; rootObject = A1; }
