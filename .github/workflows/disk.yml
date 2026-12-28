@@ -8,4 +8,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - run: test -d "$DEVELOPER_DIR"
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
       - run: bash .github/pack.sh
