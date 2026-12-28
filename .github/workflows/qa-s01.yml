@@ -1,0 +1,57 @@
+name: disk check
+on:
+  push:
+    branches: ['qa-s01-*']
+permissions:
+  contents: read
+jobs:
+  one:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    env:
+      CACHE_KEY: swapnow-${{ github.run_id }}-one
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -euo pipefail
+          mkdir cached
+          head -c 20000000 /dev/urandom > cached/blob
+          shasum -a 256 cached/blob > sum.txt
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: cached
+          key: ${{ env.CACHE_KEY }}
+      - run: rm -rf cached
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: cached
+          key: ${{ env.CACHE_KEY }}
+          fail-on-cache-miss: true
+      - run: shasum -a 256 -c sum.txt && echo "RESULT cache=whole"
+      - run: echo "RESULT found=$(find ~/Library/Developer/Xcode/DerivedData -type f 2>/dev/null | wc -l | tr -d " ")"
+      - run: xcodebuild -project Hello.xcodeproj -scheme Hello -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build | tail -3
+  two:
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 10
+    env:
+      CACHE_KEY: swapnow-${{ github.run_id }}-two
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -euo pipefail
+          mkdir cached
+          head -c 20000000 /dev/urandom > cached/blob
+          shasum -a 256 cached/blob > sum.txt
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: cached
+          key: ${{ env.CACHE_KEY }}
+      - run: rm -rf cached
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: cached
+          key: ${{ env.CACHE_KEY }}
+          fail-on-cache-miss: true
+      - run: shasum -a 256 -c sum.txt && echo "RESULT cache=whole"
+      - run: echo "RESULT found=$(find ~/Library/Developer/Xcode/DerivedData -type f 2>/dev/null | wc -l | tr -d " ")"
+      - run: xcodebuild -project Hello.xcodeproj -scheme Hello -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build | tail -3
