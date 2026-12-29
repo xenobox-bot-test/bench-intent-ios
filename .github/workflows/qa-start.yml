@@ -1,0 +1,21 @@
+name: QA runner start
+on:
+  push:
+    branches: ['qa-start-*']
+permissions: {}
+jobs:
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+    runs-on: xenobox-macos-latest
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        run: |
+          echo "START_HOST_TIME $(date -u +%FT%TZ)"
+          echo "START_LISTENERS $(ps -axo command= | grep -c '[R]unner.Listener')"
+          echo "START_ARGV_HAS_REGISTRATION $(ps -axwwo command= | grep -c -- '[-]-jitconfig')"
+          echo "START_ENV_HAS_REGISTRATION $(env | cut -d= -f1 | grep -c '^ACTIONS_RUNNER_INPUT_JITCONFIG$')"
+          echo START_DONE
