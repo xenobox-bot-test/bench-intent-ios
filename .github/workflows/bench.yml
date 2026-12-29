@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   ios-ui-build:
-    name: iOS Build
+    name: iOS Build sticky-measure
     runs-on: xenobox-macos-latest
     timeout-minutes: 60
     env:
@@ -64,16 +64,11 @@ jobs:
         working-directory: TailcatKit
         run: go build -o build/tcecho ./cmd/tcecho
 
-      - name: Cache SPM packages
-        uses: actions/cache@v6
-        with:
-          path: build/SourcePackages
-          key: ${{ runner.os }}-spm-${{ hashFiles('Intent.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
-          restore-keys: |
-            ${{ runner.os }}-spm-
-
       - name: Resolve SPM packages
         run: scripts/xcodebuild.sh resolve
+
+      - name: Show the repo disk before the build
+        run: du -sk "$HOME/Library/Developer/Xcode/DerivedData/" build/SourcePackages 2>/dev/null || echo empty
 
       - name: Build
         run: scripts/xcodebuild.sh build-ios
