@@ -39,28 +39,16 @@ jobs:
             xcrun metal -v
           fi
 
-      - name: Cache TailcatKit.xcframework
-        id: tailcat-cache
-        uses: actions/cache@v6
-        with:
-          path: |
-            TailcatKit/build/TailcatKit.xcframework
-            TailcatKit/build/tcecho
-          key: ${{ runner.os }}-tailcatkit-v2-${{ hashFiles('TailcatKit/**/*.go', 'TailcatKit/go.mod', 'TailcatKit/go.sum', 'TailcatKit/build_xcframework.sh', 'TailcatKit/LICENSE.tailcat') }}
-
       - name: Set up Go
-        if: steps.tailcat-cache.outputs.cache-hit != 'true'
         uses: actions/setup-go@v7
         with:
           go-version-file: TailcatKit/go.mod
           cache: false
 
       - name: Build TailcatKit.xcframework
-        if: steps.tailcat-cache.outputs.cache-hit != 'true'
         run: ./TailcatKit/build_xcframework.sh
 
       - name: Build tailcat echo server
-        if: steps.tailcat-cache.outputs.cache-hit != 'true'
         working-directory: TailcatKit
         run: go build -o build/tcecho ./cmd/tcecho
 
